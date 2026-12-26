@@ -1,0 +1,10 @@
+.git
+.gitea
+target
+data
+*.engram
+docs
+verification
+# The image already carries this toolchain. The file would make rustup add
+# rustfmt and clippy, which the build does not use.
+rust-toolchain.toml

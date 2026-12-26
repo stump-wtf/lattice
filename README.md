@@ -90,6 +90,21 @@ outcome (`lattice.eval.task_outcome`, one of `success`, `partial`,
 `failure`). A run with no outcome marker is `unknown`, and `unknown` never
 promotes.
 
+## Container image
+
+CI publishes `gitea.stump.rocks/stump.wtf/lattice` for `linux/amd64` from
+every commit on `main`, tagged `latest` and `sha-<commit>`. `make image`
+builds one locally. It listens on port 4318 and keeps the graph in `/data`:
+
+```sh
+make image
+docker run -d --name lattice -p 127.0.0.1:4318:4318 -v lattice:/data lattice:dev
+docker stop lattice && docker run --rm -v lattice:/data lattice:dev show <trace-id>
+```
+
+The receiver has no authentication and no TLS, so publish it on a private
+network only.
+
 ## Configuration
 
 Layered, each layer overriding the one before:

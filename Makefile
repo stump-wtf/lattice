@@ -1,4 +1,4 @@
-.PHONY: build test lint check proofs verify mutants boundary
+.PHONY: build test lint check proofs verify mutants boundary image clean
 
 build:
 	cargo build --workspace --locked
@@ -56,6 +56,10 @@ mutants:
 # shell is not verified.
 boundary:
 	python3 verification/boundary.py
+
+# The container image, for the host's own architecture. CI publishes amd64.
+image:
+	docker build -t lattice:dev .
 
 clean:
 	cargo clean
