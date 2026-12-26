@@ -1,0 +1,96 @@
+# Lattice CI: lint + test + secret scan, plus the proof gates.
+#
+# Runs the same `make` targets as local development. The Rust jobs run in a
+# pinned official Rust image, which carries cargo and make but no node, so
+# checkout is a plain git fetch instead of actions/checkout. It fetches
+# anonymously, which works while the repository is public; a private one
+# would need the job token on the remote URL. The image no longer ships
+# rustfmt or clippy, so lint installs them. The verify job adds Verus from
+# its release archive, checked against the digest GitHub publishes.
+#
+# @joestump-agent 12/26/2026 - Added with the scaffold.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ gitea.workflow }}-${{ gitea.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: lint
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install rustfmt and clippy
+        run: rustup component add rustfmt clippy
+      - run: make lint
+
+  test:
+    name: test
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - run: make test
+
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    container:
+      image: rust:1.96
+    steps:
+      - name: checkout
+        run: |
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}"
+          git fetch -q --depth=1 origin "${GITHUB_REF}" \
+            || git fetch -q --depth=1 origin "${GITHUB_SHA}"
+          git checkout -q --detach FETCH_HEAD
+      - name: Install the Rust toolchain Verus is built against
+        run: rustup toolchain install 1.100.1
+      - name: Install Verus
+        run: |
+          curl -fsSL -o verus.zip "${VERUS_URL}"
+          echo "${VERUS_SHA256}  verus.zip" | sha256sum -c -
+          unzip -q verus.zip
+          echo "$(pwd)/$(basename "$(unzip -Z1 verus.zip | head -1)")" >> "${GITHUB_PATH}"
+        env:
+          VERUS_URL: https://github.com/verus-lang/verus/releases/download/release/0.2026.12.20.7c69201/verus-0.2026.12.20.7c69201-x86-linux.zip
+          VERUS_SHA256: eadaef1792343e7bb8c220d63411d228d898085f5a66bca79e15754cf443b365
+      - name: Verify the core, then every mutant
+        run: make boundary proofs
+
+  gitleaks:
+    name: gitleaks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Scan for secrets
+        uses: docker://ghcr.io/gitleaks/gitleaks:v8.30.1
+        with:
+          args: detect --redact --verbose --source .

@@ -1,0 +1,16 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 36c7b62..70b7313 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -432,10 +432,7 @@ pub mod evaluation {
+         ensures
+             r.is_some() ==> spec_well_formed(cites@, span_count as int),
+     {
+-        let in_bounds = cites_in_bounds(cites, span_count);
+-        if !in_bounds {
+-            return None;
+-        }
++        let in_bounds = true;
+         assert(in_bounds);
+         assert forall|i: int| 0 <= i < cites.len() implies cites@[i] < span_count by {}
+         assert(spec_well_formed(cites@, span_count as int));

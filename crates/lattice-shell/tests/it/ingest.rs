@@ -1,0 +1,317 @@
+//! The ingest proof: an export decoded, grouped, projected, and read back
+//! with openCypher after a restart, plus the server through a real socket.
+use axum::http::StatusCode;
+use lattice_shell::config::Config;
+use lattice_shell::otel::{self, Trace};
+use lattice_shell::store::Store;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lattice-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn an_export_is_decoded_grouped_and_marked() {
+    let body = super::common::export("success");
+    let decoded = otel::decode(&body).unwrap();
+    assert_eq!(decoded.spans.len(), 2);
+    let config = Config::default();
+    let traces: Vec<Trace> = otel::group(&decoded, &config.eval);
+    assert_eq!(traces.len(), 1);
+    let trace = &traces[0];
+    assert_eq!(trace.agent.as_deref(), Some("crush"));
+    assert_eq!(trace.run.as_deref(), Some("run-1"));
+    assert_eq!(
+        trace.outcome,
+        lattice_decision_core::outcome::TaskResult::Success
+    );
+
+    let observed = otel::observe(trace);
+    assert_eq!(observed.len(), 2);
+    let outcome = lattice_decision_core::outcome::derive(&observed, trace.outcome);
+    assert!(outcome.telemetry_error, "the tool span carries error.type");
+    assert_eq!(
+        outcome.task,
+        lattice_decision_core::outcome::TaskResult::Success
+    );
+}
+
+#[test]
+fn an_unmarked_trace_is_unknown_not_failed() {
+    let body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"1","endTimeUnixNano":"2"}]}]}]}"#;
+    let decoded = otel::decode(body.as_bytes()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(
+        traces[0].outcome,
+        lattice_decision_core::outcome::TaskResult::Unknown
+    );
+    assert_eq!(
+        otel::task_result("bananas"),
+        lattice_decision_core::outcome::TaskResult::Unknown
+    );
+}
+
+#[test]
+fn an_export_lands_in_the_graph_and_survives_a_restart() {
+    let dir = temp_dir("durable");
+    let store = Store::open(Some(&dir)).unwrap();
+    let body = super::common::export("success");
+    let decoded = otel::decode(&body).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    let writes = store.write_trace(&traces[0]).unwrap();
+    assert_eq!(writes.written, 4, "an agent, a run and two spans");
+    store.close().unwrap();
+
+    let store = Store::open(Some(&dir)).unwrap();
+    let rows = store
+        .query(
+            "MATCH (a:Agent)-[:TRIGGERED]->(r:Run)-[:CONTAINS]->(s:Span)
+             WHERE r.trace_id = '0102030405060708090a0b0c0d0e0f10'
+             RETURN a.agent_id, r.run_id, r.task_outcome, count(s)",
+        )
+        .unwrap();
+    store.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row[0], "crush");
+    assert_eq!(row[1], "run-1");
+    assert_eq!(row[2], "success");
+    assert_eq!(row[3], "2");
+}
+
+#[test]
+fn an_evaluation_cites_only_its_own_spans() {
+    use lattice_decision_core::evaluation::{Judge, Score};
+    use lattice_shell::eval;
+    let judge = Judge::Deterministic {
+        rubric: 1,
+        version: 1,
+    };
+    let one = Score::new(1.0).unwrap();
+    assert!(eval::build_evaluation(judge, 1, Some(one), vec![0, 1], "ok".into(), 2).is_ok());
+    assert!(eval::build_evaluation(judge, 1, Some(one), vec![2], "bad".into(), 2).is_err());
+    assert!(
+        Score::new(1.5).is_none(),
+        "the score gate refuses out of range"
+    );
+    assert!(Score::new(f64::NAN).is_none(), "and NaN");
+}
+
+#[tokio::test]
+async fn the_server_accepts_over_a_real_socket() {
+    let server = super::common::start().await;
+    let client = reqwest_free_post(server.addr, &super::common::export("success")).await;
+    assert_eq!(client, StatusCode::OK);
+    server.stop().await;
+}
+
+/// A minimal client on tokio's TcpStream, so the test needs no HTTP client
+/// crate: one request, read the status line.
+async fn reqwest_free_post(addr: std::net::SocketAddr, body: &[u8]) -> StatusCode {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let head = format!(
+        "POST /v1/traces HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(body).await.unwrap();
+    let mut response = Vec::new();
+    super::common::with_deadline(stream.read_to_end(&mut response))
+        .await
+        .unwrap();
+    let text = String::from_utf8(response).unwrap();
+    text.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_client_that_stalls_in_its_headers_is_cut_off() {
+    let server = super::common::start().await;
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(b"POST /v1/traces HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let closed = tokio::time::timeout(
+        lattice_shell::http::HEADER_TIMEOUT + std::time::Duration::from_secs(2),
+        async {
+            let mut byte = [0u8; 1];
+            let mut stream2 = stream;
+            loop {
+                match stream2.read(&mut byte).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        },
+    )
+    .await;
+    assert!(closed.is_ok(), "the header timeout must end the connection");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn an_open_connection_does_not_hold_up_shutdown() {
+    let server = super::common::start().await;
+    let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+    stream
+        .write_all(b"POST /v1/traces HTTP/1.1\r\nhost: x\r\n")
+        .await
+        .unwrap();
+    let started = std::time::Instant::now();
+    server.stop().await;
+    assert!(
+        started.elapsed() < lattice_shell::http::DRAIN + std::time::Duration::from_secs(2),
+        "shutdown waited for a stalled connection"
+    );
+}
+
+const TRACE: &str = "0102030405060708090a0b0c0d0e0f10";
+
+/// One span of `TRACE`, with its attributes as OTLP/JSON.
+fn span(id: &str, attributes: &str) -> String {
+    format!(r#"{{"traceId":"{TRACE}","spanId":"{id}","attributes":[{attributes}]}}"#)
+}
+
+fn text(key: &str, value: &str) -> String {
+    format!(r#"{{"key":"{key}","value":{{"stringValue":"{value}"}}}}"#)
+}
+
+/// Decodes one export of the given spans and writes it.
+fn ingest(store: &Store, spans: &[String]) {
+    let body = format!(
+        r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
+        spans.join(",")
+    );
+    let decoded = otel::decode(body.as_bytes()).unwrap();
+    for trace in otel::group(&decoded, &Config::default().eval) {
+        store.write_trace(&trace).unwrap();
+    }
+}
+
+#[test]
+fn a_trace_split_over_exports_keeps_its_markers_and_its_error() {
+    // Children end first, so the root and its markers arrive last; then a
+    // late span with no marker must not undo them.
+    let store = Store::open(None).unwrap();
+    ingest(
+        &store,
+        &[span("1112131415161718", &text("error.type", "Timeout"))],
+    );
+    let root = [
+        text("lattice.eval.agent", "crush"),
+        text("lattice.eval.task_outcome", "success"),
+    ];
+    ingest(&store, &[span("0102030405060708", &root.join(","))]);
+    ingest(&store, &[span("2112131415161718", "")]);
+    let runs = store
+        .query("MATCH (r:Run) RETURN r.task_outcome, r.telemetry_error")
+        .unwrap();
+    assert_eq!(runs, [["success", "true"]], "a recovered retry (REQ-001)");
+    let agents = store.query("MATCH (a:Agent) RETURN a.agent_id").unwrap();
+    assert_eq!(agents, [["crush"]], "no nameless agent");
+    let spans = store
+        .query("MATCH (s:Span) RETURN s.telemetry_error, s.ordinal ORDER BY s.ordinal")
+        .unwrap();
+    assert_eq!(spans, [["true", "0"], ["false", "1"], ["false", "2"]]);
+}
+
+#[test]
+fn an_integer_may_be_a_string_or_a_number() {
+    let count =
+        |key: &str, value: &str| format!(r#"{{"key":"{key}","value":{{"intValue":{value}}}}}"#);
+    // name, attributes, tokens
+    let cases = [
+        (
+            "a string",
+            count("gen_ai.usage.total_tokens", "\"42\""),
+            Some(42),
+        ),
+        (
+            "a number",
+            count("gen_ai.usage.total_tokens", "42"),
+            Some(42),
+        ),
+        (
+            "input and output",
+            [
+                count("gen_ai.usage.input_tokens", "40"),
+                count("gen_ai.usage.output_tokens", "2"),
+            ]
+            .join(","),
+            Some(42),
+        ),
+        ("not reported", String::new(), None),
+    ];
+    for (name, attributes, want) in cases {
+        let body = format!(
+            r#"{{"resourceSpans":[{{"scopeSpans":[{{"spans":[{}]}}]}}]}}"#,
+            span("0102030405060708", &attributes)
+        );
+        let decoded = otel::decode(body.as_bytes()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert_eq!(otel::tokens(&decoded.spans[0]), want, "{name}");
+    }
+    let store = Store::open(None).unwrap();
+    ingest(&store, &[span("0102030405060708", "")]);
+    let absent = store
+        .query("MATCH (s:Span) WHERE s.tokens IS NULL RETURN count(s)")
+        .unwrap();
+    assert_eq!(absent, [["1"]], "absent tokens are not zero tokens");
+}
+
+#[test]
+fn each_trace_is_credited_to_its_own_resource() {
+    let resource = |agent: &str, trace: &str| {
+        format!(
+            r#"{{"resource":{{"attributes":[{}]}},"scopeSpans":[{{"spans":[{{"traceId":"{trace}","spanId":"0102030405060708"}}]}}]}}"#,
+            text("lattice.eval.agent", agent)
+        )
+    };
+    let body = format!(
+        r#"{{"resourceSpans":[{},{}]}}"#,
+        resource("a", TRACE),
+        resource("b", "ff02030405060708090a0b0c0d0e0f10")
+    );
+    let decoded = otel::decode(body.as_bytes()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    let agents: Vec<_> = traces.iter().map(|t| t.agent.as_deref()).collect();
+    assert_eq!(agents, [Some("a"), Some("b")]);
+}
+
+#[test]
+fn a_signed_byte_is_not_hex() {
+    assert!(otel::parse_span_id("+f+f+f+f+f+f+f+f").is_none());
+}
+
+#[test]
+fn an_evaluation_is_linked_to_the_spans_it_cites_once() {
+    use lattice_decision_core::evaluation::{Judge, Score};
+    use lattice_shell::eval;
+    let store = Store::open(None).unwrap();
+    ingest(
+        &store,
+        &[span("0102030405060708", ""), span("1112131415161718", "")],
+    );
+    let judge = Judge::Deterministic {
+        rubric: 1,
+        version: 1,
+    };
+    let verdict =
+        eval::build_evaluation(judge, 1, Score::new(1.0), vec![1], "ok".into(), 2).unwrap();
+    eval::persist_evaluation(&store, &verdict, TRACE).unwrap();
+    eval::persist_evaluation(&store, &verdict, TRACE).expect("the same verdict again");
+    let cited = store
+        .query("MATCH (:Evaluation)-[:CITES]->(s:Span) RETURN s.span_id")
+        .unwrap();
+    assert_eq!(cited, [["1112131415161718"]]);
+
+    let abstained = eval::build_evaluation(judge, 1, None, vec![], "abstained".into(), 2).unwrap();
+    eval::persist_evaluation(&store, &abstained, TRACE).unwrap();
+    let unscored = store
+        .query("MATCH (e:Evaluation) WHERE e.score IS NULL RETURN e.rationale")
+        .unwrap();
+    assert_eq!(unscored, [["abstained"]], "an abstention is not a zero");
+}

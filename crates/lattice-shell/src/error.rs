@@ -1,0 +1,209 @@
+//! One error enum decides everything: variant to code, code to HTTP status
+//! and exit code, each in an exhaustive `match`.
+//!
+//! Governing: the error envelope is cairn's shape, so one client library
+//! reads both stacks.
+//!
+//! @joestump-agent 12/26/2026 - Added with the scaffold.
+//! @joestump-agent 12/26/2026 - Added `code()` as a fieldless contract and
+//!   `Code::status()` beside `Code::exit()`, so the server and the CLI
+//!   cannot drift.
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+/// The public contract: a fieldless enum with a status and an exit code.
+/// Each `match` has no `_` arm, so a new code does not compile until
+/// someone decides both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// Configuration could not be read or parsed.
+    Config,
+    /// The Engram database refused or failed.
+    Database,
+    /// A request body was not a well-formed OTLP export.
+    MalformedExport,
+    /// An evaluation could not be built from what was given.
+    InvalidEvaluation,
+    /// Writing to the database timed out.
+    DatabaseTimeout,
+    /// A body axum refused: not JSON, or the wrong shape.
+    BodyRefused,
+    /// A body over the size limit.
+    BodyTooLarge,
+    /// No such route.
+    NoRoute,
+    /// A panic in a handler.
+    Panic,
+}
+
+impl Code {
+    /// The fixed message a client sees. The `Display` text of `Error`
+    /// never leaves the process.
+    pub fn message(self) -> &'static str {
+        match self {
+            Code::Config => "invalid configuration",
+            Code::Database => "database unavailable",
+            Code::MalformedExport => "the export was not valid OTLP/JSON",
+            Code::InvalidEvaluation => "the evaluation was invalid",
+            Code::DatabaseTimeout => "database write timed out",
+            Code::BodyRefused => "the request body was refused",
+            Code::BodyTooLarge => "the request body was too large",
+            Code::NoRoute => "no such route",
+            Code::Panic => "internal error",
+        }
+    }
+
+    /// The HTTP status a client receives.
+    pub fn status(self) -> u16 {
+        match self {
+            Code::Config => 500,
+            Code::Database => 503,
+            Code::MalformedExport => 400,
+            Code::InvalidEvaluation => 400,
+            Code::DatabaseTimeout => 503,
+            Code::BodyRefused => 400,
+            Code::BodyTooLarge => 413,
+            Code::NoRoute => 404,
+            Code::Panic => 500,
+        }
+    }
+
+    /// The exit code the CLI returns. The table is cairn's.
+    pub fn exit(self) -> i32 {
+        match self {
+            Code::Config => 2,
+            Code::Database => 1,
+            Code::MalformedExport => 2,
+            Code::InvalidEvaluation => 2,
+            Code::DatabaseTimeout => 1,
+            Code::BodyRefused => 2,
+            Code::BodyTooLarge => 2,
+            Code::NoRoute => 5,
+            Code::Panic => 1,
+        }
+    }
+}
+
+/// Every failure the binary reports. The client sees the code's fixed
+/// message; the log sees the cause.
+#[derive(Debug, Error)]
+pub enum Error {
+    /// Configuration could not be read or parsed.
+    #[error("invalid configuration")]
+    Config {
+        #[from]
+        source: ConfigError,
+    },
+    /// The Engram database refused or failed.
+    #[error("database: {0}")]
+    Database(#[from] engram::Error),
+    /// A request body was not a well-formed OTLP export.
+    #[error("malformed export: {0}")]
+    MalformedExport(String),
+    /// An evaluation could not be built from what was given.
+    #[error("invalid evaluation: {0}")]
+    InvalidEvaluation(String),
+    /// Writing to the database timed out.
+    #[error("database write timed out")]
+    DatabaseTimeout,
+    /// A body axum refused: not JSON, or the wrong shape.
+    #[error("body refused: {0}")]
+    BodyRefused(String),
+    /// A body over the size limit.
+    #[error("body too large")]
+    BodyTooLarge,
+    /// A handler panicked.
+    #[error("a handler panicked")]
+    Panic,
+    /// A command that reads the graph was given no data directory.
+    #[error("no database: pass --data-dir or set LATTICE_DB__PATH")]
+    NoDatabase,
+    /// The signal handlers could not be installed.
+    #[error("could not install signal handlers: {0}")]
+    Signals(std::io::Error),
+    /// No such route.
+    #[error("no such route")]
+    NoRoute,
+    /// Could not bind the listener.
+    #[error("could not listen on {0}")]
+    Listen(String),
+}
+
+impl Error {
+    /// The code a client branches on.
+    pub fn code(&self) -> Code {
+        match self {
+            Error::Config { .. } => Code::Config,
+            Error::Database(_) => Code::Database,
+            Error::MalformedExport(_) => Code::MalformedExport,
+            Error::InvalidEvaluation(_) => Code::InvalidEvaluation,
+            Error::DatabaseTimeout => Code::DatabaseTimeout,
+            Error::BodyRefused(_) => Code::BodyRefused,
+            Error::BodyTooLarge => Code::BodyTooLarge,
+            Error::Panic => Code::Panic,
+            Error::NoDatabase => Code::Config,
+            Error::Signals(_) => Code::Config,
+            Error::NoRoute => Code::NoRoute,
+            Error::Listen(_) => Code::Config,
+        }
+    }
+
+    /// The exit code the CLI returns for this error.
+    pub fn exit(&self) -> i32 {
+        self.code().exit()
+    }
+}
+
+/// Configuration failures, each naming what was being read.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    /// The file could not be read.
+    #[error("could not read {path}: {source}")]
+    Read {
+        path: PathBuf,
+        source: std::io::Error,
+    },
+    /// The file was not valid TOML for this configuration.
+    #[error("could not parse {path}: {source}")]
+    Parse {
+        path: PathBuf,
+        source: toml::de::Error,
+    },
+    /// An environment variable did not parse.
+    #[error("{name}: {message}")]
+    Variable { name: String, message: String },
+}
+
+impl Code {
+    /// The stable snake_case code a client branches on.
+    pub fn name(self) -> &'static str {
+        match self {
+            Code::Config => "config",
+            Code::Database => "database",
+            Code::MalformedExport => "malformed_export",
+            Code::InvalidEvaluation => "invalid_evaluation",
+            Code::DatabaseTimeout => "database_timeout",
+            Code::BodyRefused => "body_refused",
+            Code::BodyTooLarge => "body_too_large",
+            Code::NoRoute => "not_found",
+            Code::Panic => "internal",
+        }
+    }
+}
+
+impl From<axum::extract::rejection::JsonRejection> for Error {
+    fn from(rejection: axum::extract::rejection::JsonRejection) -> Self {
+        Error::BodyRefused(rejection.body_text())
+    }
+}
+
+impl From<axum::extract::rejection::BytesRejection> for Error {
+    fn from(rejection: axum::extract::rejection::BytesRejection) -> Self {
+        if rejection.status() == axum::http::StatusCode::PAYLOAD_TOO_LARGE {
+            Error::BodyTooLarge
+        } else {
+            Error::BodyRefused(rejection.body_text())
+        }
+    }
+}

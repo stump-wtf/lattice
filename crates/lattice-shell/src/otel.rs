@@ -1,0 +1,372 @@
+//! The OTLP normalizer: decodes an export, reconstructs traces by
+//! `trace_id`, and folds each run into the pure observations the core
+//! decides on. No decision is made here.
+//!
+//! OTLP acknowledgement is not end-to-end delivery, so the same export may
+//! arrive twice. Deduplication lives in the store, keyed on
+//! `(trace_id, span_id)`.
+//!
+//! @joestump-agent 12/26/2026 - Decodes OTLP/JSON first. Protobuf is a
+//!   follow-up: the JSON encoding is what every SDK can emit on the HTTP
+//!   transport, and the normalizer is the same once bytes are a `Span`.
+//!
+//! @joestump 12/26/2026 - A 64-bit integer is read as a string or a number:
+//!   proto3 JSON allows both, and refusing the number refused the whole
+//!   export. Each span keeps its own resource, so a batch from two agents is
+//!   no longer credited to the first. Token counts are read from the integer
+//!   form, where they are sent; they were read from the string form only.
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer};
+
+use crate::config::Eval as EvalConfig;
+use crate::error::Error;
+use lattice_decision_core::outcome::{Observation, SpanId, TaskResult, TraceId};
+
+/// The top level of an OTLP/JSON trace export.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TracesData {
+    /// The resource spans in the export. Absent means an empty batch,
+    /// which is a legal export.
+    #[serde(default)]
+    pub resource_spans: Vec<ResourceSpans>,
+}
+
+/// One OTLP resource span, as the JSON encoding carries it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceSpans {
+    /// The resource that produced the spans.
+    pub resource: Option<Resource>,
+    /// The scope spans beneath it.
+    #[serde(default)]
+    pub scope_spans: Vec<ScopeSpans>,
+}
+
+/// One OTLP scope, holding spans.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopeSpans {
+    /// The spans themselves.
+    #[serde(default)]
+    pub spans: Vec<SpanRecord>,
+}
+
+/// The resource that produced telemetry.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Resource {
+    /// Attribute list, as OTLP/JSON encodes it.
+    pub attributes: Option<Vec<KeyValue>>,
+}
+
+/// One OTLP span.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpanRecord {
+    /// The 16-byte trace identifier, hex.
+    pub trace_id: String,
+    /// The 8-byte span identifier, hex.
+    pub span_id: String,
+    /// The 8-byte parent identifier, hex, or empty for a root.
+    #[serde(default)]
+    pub parent_span_id: String,
+    /// What the span is about.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Start of the span, nanoseconds since the epoch, in decimal.
+    #[serde(default, deserialize_with = "decimal")]
+    pub start_time_unix_nano: Option<String>,
+    /// End of the span, nanoseconds since the epoch, in decimal.
+    #[serde(default, deserialize_with = "decimal")]
+    pub end_time_unix_nano: Option<String>,
+    /// Span status.
+    #[serde(default)]
+    pub status: Option<Status>,
+    /// Span attributes.
+    #[serde(default)]
+    pub attributes: Option<Vec<KeyValue>>,
+    /// Attributes of the resource that produced this span. `decode` fills
+    /// it in: on the wire a span sits under its resource.
+    #[serde(skip)]
+    pub resource: Arc<Vec<KeyValue>>,
+}
+
+/// A span's status.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Status {
+    /// 0 is unset, 1 is ok, 2 is error.
+    pub code: Option<u32>,
+}
+
+/// An attribute.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KeyValue {
+    /// The attribute key.
+    pub key: String,
+    /// The attribute value.
+    pub value: Option<AnyValue>,
+}
+
+/// An attribute value, tagged by kind.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnyValue {
+    /// String form.
+    #[serde(default)]
+    pub string_value: Option<String>,
+    /// Integer form, in decimal.
+    #[serde(default, deserialize_with = "decimal")]
+    pub int_value: Option<String>,
+}
+
+/// Reads a 64-bit integer in either form proto3 JSON allows, a decimal
+/// string or a number, and keeps it as text.
+fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Decimal {
+        Text(String),
+        Number(serde_json::Number),
+    }
+    Ok(
+        Option::<Decimal>::deserialize(deserializer)?.map(|value| match value {
+            Decimal::Text(text) => text,
+            Decimal::Number(number) => number.to_string(),
+        }),
+    )
+}
+
+/// A decoded export: every span it carried.
+pub struct Export {
+    /// The spans, in arrival order.
+    pub spans: Vec<SpanRecord>,
+}
+
+/// Decodes an OTLP/JSON export. A malformed export is an error, never a
+/// panic.
+pub fn decode(body: &[u8]) -> Result<Export, Error> {
+    let export: TracesData = serde_json::from_slice(body)
+        .map_err(|error| Error::MalformedExport(format!("not OTLP/JSON: {error}")))?;
+    let mut spans = Vec::new();
+    for resource_spans in export.resource_spans {
+        let resource = Arc::new(
+            resource_spans
+                .resource
+                .and_then(|resource| resource.attributes)
+                .unwrap_or_default(),
+        );
+        for scope_spans in resource_spans.scope_spans {
+            for mut span in scope_spans.spans {
+                span.resource = Arc::clone(&resource);
+                spans.push(span);
+            }
+        }
+    }
+    for span in &spans {
+        if parse_trace_id(&span.trace_id).is_none() {
+            return Err(Error::MalformedExport(format!(
+                "span {} has a trace id that is not 32 hex characters",
+                span.name.clone().unwrap_or_default()
+            )));
+        }
+        if parse_span_id(&span.span_id).is_none() {
+            return Err(Error::MalformedExport(format!(
+                "span {} has a span id that is not 16 hex characters",
+                span.name.clone().unwrap_or_default()
+            )));
+        }
+    }
+    Ok(Export { spans })
+}
+
+/// The spans of one trace, grouped, with the run markers read from them.
+pub struct Trace {
+    /// The trace's identifier, decoded.
+    pub id: TraceId,
+    /// Its spans, in arrival order.
+    pub spans: Vec<SpanRecord>,
+    /// The agent that produced it, if a span or the resource carried the
+    /// marker.
+    pub agent: Option<String>,
+    /// The run identifier a span carried, if any.
+    pub run: Option<String>,
+    /// The runtime's own task outcome marker.
+    pub outcome: TaskResult,
+}
+
+/// Groups decoded spans by trace and reads the run markers. Orphan spans
+/// are kept: a trace whose root never arrived is still evidence.
+pub fn group(decoded: &Export, config: &EvalConfig) -> Vec<Trace> {
+    let mut by_trace: HashMap<TraceId, Vec<SpanRecord>> = HashMap::new();
+    for span in &decoded.spans {
+        if let Some(id) = parse_trace_id(&span.trace_id) {
+            by_trace.entry(id).or_default().push(span.clone());
+        }
+    }
+    let mut traces: Vec<Trace> = by_trace
+        .into_iter()
+        .map(|(id, spans)| {
+            let agent = marker(&spans, &config.agent_attribute);
+            let run = marker(&spans, &config.run_attribute);
+            let outcome = match marker(&spans, &config.outcome_attribute) {
+                Some(marker) => task_result(&marker),
+                None => TaskResult::Unknown,
+            };
+            Trace {
+                id,
+                spans,
+                agent,
+                run,
+                outcome,
+            }
+        })
+        .collect();
+    traces.sort_by_key(|trace| trace.id.bytes);
+    traces
+}
+
+/// Folds a trace into the observations the core derives an outcome from.
+pub fn observe(trace: &Trace) -> Vec<Observation> {
+    let mut observations = Vec::new();
+    for span in &trace.spans {
+        let Some(span_id) = parse_span_id(&span.span_id) else {
+            continue;
+        };
+        let start = span.start_time_unix_nano.as_deref().and_then(parse_nanos);
+        let end = span.end_time_unix_nano.as_deref().and_then(parse_nanos);
+        let duration_ns = match (start, end) {
+            (Some(start), Some(end)) => end.saturating_sub(start),
+            _ => 0,
+        };
+        observations.push(Observation {
+            trace: trace.id,
+            span: span_id,
+            telemetry_error: telemetry_error(span),
+            duration_ns,
+            generation_ns: None,
+            tokens: tokens(span),
+        });
+    }
+    observations
+}
+
+/// Whether a span recorded an error: its status is `Error`, or it carries
+/// `error.type`.
+///
+/// Governing: ADR-0002, REQ-001.
+pub fn telemetry_error(span: &SpanRecord) -> bool {
+    span.status
+        .as_ref()
+        .is_some_and(|status| status.code == Some(2))
+        || attribute_on(span, "error.type").is_some()
+}
+
+/// The tokens a span reported: the total when it gives one, else input plus
+/// output, which is all the GenAI conventions define. `None` when it reported
+/// neither, because absent tokens are not zero tokens.
+pub fn tokens(span: &SpanRecord) -> Option<u64> {
+    if let Some(total) = integer_on(span, "gen_ai.usage.total_tokens") {
+        return Some(total);
+    }
+    let input = integer_on(span, "gen_ai.usage.input_tokens");
+    let output = integer_on(span, "gen_ai.usage.output_tokens");
+    match (input, output) {
+        (None, None) => None,
+        _ => Some(
+            input
+                .unwrap_or_default()
+                .saturating_add(output.unwrap_or_default()),
+        ),
+    }
+}
+
+/// Maps a task outcome marker to a `TaskResult`. An unrecognised marker is
+/// `Unknown`, never a failure: an unknown word from a runtime is not
+/// evidence that the task failed.
+pub fn task_result(marker: &str) -> TaskResult {
+    match marker {
+        "success" => TaskResult::Success,
+        "partial" => TaskResult::Partial,
+        "failure" => TaskResult::Failure,
+        _ => TaskResult::Unknown,
+    }
+}
+
+/// The marker a `TaskResult` is written as: the inverse of `task_result`, so
+/// the graph holds the same words a runtime sends.
+pub fn task_result_name(result: TaskResult) -> &'static str {
+    match result {
+        TaskResult::Success => "success",
+        TaskResult::Partial => "partial",
+        TaskResult::Failure => "failure",
+        TaskResult::Unknown => "unknown",
+    }
+}
+
+/// Decodes a hex trace identifier.
+pub fn parse_trace_id(text: &str) -> Option<TraceId> {
+    decode_hex::<16>(text).map(|bytes| TraceId { bytes })
+}
+
+/// Decodes a hex span identifier.
+pub fn parse_span_id(text: &str) -> Option<SpanId> {
+    decode_hex::<8>(text).map(|bytes| SpanId { bytes })
+}
+
+fn decode_hex<const N: usize>(text: &str) -> Option<[u8; N]> {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if pairs.len() != N || !rest.is_empty() {
+        return None;
+    }
+    let mut bytes = [0u8; N];
+    for (byte, [high, low]) in bytes.iter_mut().zip(pairs) {
+        // Digit by digit: `u8::from_str_radix` also accepts a sign, as in `+f`.
+        let high = char::from(*high).to_digit(16)?;
+        let low = char::from(*low).to_digit(16)?;
+        *byte = u8::try_from((high << 4) | low).ok()?;
+    }
+    Some(bytes)
+}
+
+fn parse_nanos(text: &str) -> Option<u128> {
+    text.parse::<u128>().ok()
+}
+
+/// A run marker: from any span of the trace, else from any of their resources.
+fn marker(spans: &[SpanRecord], name: &str) -> Option<String> {
+    spans
+        .iter()
+        .find_map(|span| attribute_on(span, name))
+        .or_else(|| {
+            spans
+                .iter()
+                .find_map(|span| find(&span.resource, name)?.string_value.clone())
+        })
+}
+
+fn attribute_on(span: &SpanRecord, name: &str) -> Option<String> {
+    find(span.attributes.as_ref()?, name)?.string_value.clone()
+}
+
+fn integer_on(span: &SpanRecord, name: &str) -> Option<u64> {
+    let value = find(span.attributes.as_ref()?, name)?;
+    value
+        .int_value
+        .as_ref()
+        .or(value.string_value.as_ref())?
+        .parse()
+        .ok()
+}
+
+fn find<'a>(attributes: &'a [KeyValue], name: &str) -> Option<&'a AnyValue> {
+    attributes
+        .iter()
+        .find(|entry| entry.key == name)?
+        .value
+        .as_ref()
+}

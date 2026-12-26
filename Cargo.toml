@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = ["crates/lattice-shell", "crates/lattice-decision-core"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+rust-version = "1.96"
+license = "MIT"
+
+[workspace.dependencies]
+# Engram is not on crates.io: the name is taken by an unrelated crate. The tag
+# pins the whole git dependency; bump it deliberately, after re-running the
+# ingest proof below.
+lattice-decision-core = { path = "crates/lattice-decision-core" }
+# Pinned to the Verus release that `make verify` expects: the verifier ships a
+# vstd of the same commit and rejects a mismatch. Bump both together.
+vstd = { git = "https://github.com/verus-lang/verus.git", tag = "release/0.2026.12.20.7c69201" }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+# Verus sets this cfg while verifying; rustc warns on it during a normal build
+# unless it is declared.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_only)'] }
+
+[workspace.lints.clippy]
+arithmetic_side_effects = "deny"
+indexing_slicing = "deny"
+panic = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

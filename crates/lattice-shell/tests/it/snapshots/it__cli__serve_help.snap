@@ -1,0 +1,12 @@
+---
+source: crates/lattice-shell/tests/it/cli.rs
+expression: stdout
+---
+Run the OTLP receiver
+
+Usage: lattice serve [OPTIONS]
+
+Options:
+      --listen <LISTEN>      Address to listen on [env: LATTICE_LISTEN] [default: 127.0.0.1:4318]
+      --data-dir <DATA_DIR>  Engram data directory. Omit for in-memory [env: LATTICE_DB__PATH]
+  -h, --help                 Print help

@@ -1,0 +1,229 @@
+//! Layered configuration: built-in defaults, then an optional TOML file, then
+//! environment variables, then flags. An empty variable is unset, because it
+//! is what `export LATTICE_LISTEN=$TYPO` leaves behind.
+//!
+//! Every setting has exactly one line in `Config::resolve`, so this file is
+//! the whole list of what the binary reads. The prefix is `LATTICE_`
+//! and nesting uses `__`, as Switchman itself does, but no setting is shared
+//! with it.
+//!
+//! @joestump-agent 12/26/2026 - Added with the scaffold.
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::{ConfigError, Error};
+
+/// Every setting the binary reads. Unknown keys are refused, so a typo fails
+/// at startup instead of being silently ignored.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// Address the OTLP receiver listens on.
+    pub listen: String,
+    /// Engram database.
+    pub db: Db,
+    /// Judge and experiment settings.
+    pub eval: Eval,
+}
+
+/// Engram connection settings.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Db {
+    /// Data directory. Empty means in-memory, which loses everything on exit
+    /// and is for tests only.
+    pub path: Option<PathBuf>,
+}
+
+/// Judge and experiment settings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Eval {
+    /// Attribute that marks the span that owns a task outcome.
+    pub outcome_attribute: String,
+    /// Attribute that carries the run identifier on the root span.
+    pub run_attribute: String,
+    /// Attribute that carries the agent name on the root span.
+    pub agent_attribute: String,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            listen: "127.0.0.1:4318".to_string(),
+            db: Db::default(),
+            eval: Eval::default(),
+        }
+    }
+}
+
+impl Default for Eval {
+    fn default() -> Self {
+        Self {
+            outcome_attribute: "lattice.eval.task_outcome".to_string(),
+            run_attribute: "lattice.eval.run_id".to_string(),
+            agent_attribute: "lattice.eval.agent".to_string(),
+        }
+    }
+}
+
+/// Environment variable prefix. `listen` is `LATTICE_LISTEN`.
+pub const ENV_PREFIX: &str = "LATTICE_";
+/// Nested key separator in environment variables.
+pub const ENV_SPLIT: &str = "__";
+/// Environment variable holding the config file path. It sits inside the
+/// prefix but names no setting, so the environment layer skips it.
+pub const CONFIG_PATH_KEY: &str = "CONFIG";
+/// The same variable's full name, which the `--config` flag reads.
+pub const CONFIG_PATH_ENV: &str = "LATTICE_CONFIG";
+
+impl Config {
+    /// Resolves configuration in order of increasing precedence: built-in
+    /// defaults, the optional config file, then environment variables. Flags
+    /// are applied by the caller after this returns.
+    pub fn resolve(
+        config_path: Option<&PathBuf>,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, Error> {
+        let mut config = match config_path {
+            Some(path) => Self::from_file(path)?,
+            None => match env(CONFIG_PATH_ENV).filter(|value| !value.is_empty()) {
+                Some(text) => Self::from_file(&PathBuf::from(text))?,
+                None => Self::default(),
+            },
+        };
+
+        if let Some(value) = pick(&env, "LISTEN")? {
+            config.listen = value;
+        }
+        if let Some(value) = pick::<PathBuf>(&env, "DB__PATH")? {
+            config.db.path = Some(value);
+        }
+        if let Some(value) = pick(&env, "EVAL__OUTCOME_ATTRIBUTE")? {
+            config.eval.outcome_attribute = value;
+        }
+        if let Some(value) = pick(&env, "EVAL__RUN_ATTRIBUTE")? {
+            config.eval.run_attribute = value;
+        }
+        if let Some(value) = pick(&env, "EVAL__AGENT_ATTRIBUTE")? {
+            config.eval.agent_attribute = value;
+        }
+        Ok(config)
+    }
+
+    fn from_file(path: &PathBuf) -> Result<Self, Error> {
+        let text = std::fs::read_to_string(path).map_err(|source| Error::Config {
+            source: ConfigError::Read {
+                path: path.clone(),
+                source,
+            },
+        })?;
+        toml::from_str(&text).map_err(|source| Error::Config {
+            source: ConfigError::Parse {
+                path: path.clone(),
+                source,
+            },
+        })
+    }
+}
+
+/// Reads one environment variable under the prefix, treating an empty value
+/// as unset.
+fn pick<T: std::str::FromStr>(
+    env: &impl Fn(&str) -> Option<String>,
+    key: &str,
+) -> Result<Option<T>, Error>
+where
+    T::Err: std::fmt::Display,
+{
+    let name = format!("{ENV_PREFIX}{key}");
+    match env(&name).filter(|text| !text.is_empty()) {
+        Some(text) => match text.parse() {
+            Ok(value) => Ok(Some(value)),
+            Err(error) => Err(Error::Config {
+                source: ConfigError::Variable {
+                    name,
+                    message: error.to_string(),
+                },
+            }),
+        },
+        None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn defaults_are_used_with_no_file_and_no_environment() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config, Config::default());
+        assert_eq!(config.listen, "127.0.0.1:4318");
+        assert!(config.db.path.is_none());
+    }
+
+    #[test]
+    fn an_empty_variable_is_unset() {
+        let env = |name: &str| {
+            if name == "LATTICE_LISTEN" {
+                Some(String::new())
+            } else {
+                None
+            }
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(config.listen, "127.0.0.1:4318");
+    }
+
+    #[test]
+    fn the_environment_overrides_the_default() {
+        let env = |name: &str| {
+            if name == "LATTICE_LISTEN" {
+                Some("127.0.0.1:9".to_string())
+            } else if name == "LATTICE_DB__PATH" {
+                Some("/tmp/x".to_string())
+            } else {
+                None
+            }
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(config.listen, "127.0.0.1:9");
+        assert_eq!(config.db.path, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn a_named_file_that_does_not_exist_is_an_error() {
+        let error =
+            Config::resolve(Some(&PathBuf::from("/nonexistent/lattice.toml")), no_env).unwrap_err();
+        assert!(matches!(error, Error::Config { .. }));
+    }
+
+    #[test]
+    fn a_misspelled_key_in_a_file_fails() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bad.toml");
+        std::fs::write(&path, "listenn = \"x\"\n").unwrap();
+        let error = Config::resolve(Some(&path), no_env).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(error, Error::Config { .. }));
+    }
+
+    #[test]
+    fn a_file_sets_nested_settings() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-good-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("good.toml");
+        std::fs::write(&path, "[eval]\noutcome_attribute = \"x.y\"\n").unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.eval.outcome_attribute, "x.y");
+        assert_eq!(config.listen, "127.0.0.1:4318");
+    }
+}

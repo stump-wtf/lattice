@@ -1,0 +1,22 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 36c7b62..6d2c323 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -628,7 +628,7 @@ pub mod promotion {
+             r.is_promote() ==> spec_evidence_holds(baseline, candidate),
+             !r.is_promote() ==> r.spec_failing().len() > 0,
+             spec_decides(&r, r.spec_failing()),
+-            r.is_promote() <== r.spec_failing().len() == 0,
++            r.is_promote() ==> r.spec_failing().len() == 0,
+     {
+         let uncalibrated = !baseline.judge_calibrated;
+         let not_success = match candidate.task {
+@@ -677,7 +677,7 @@ pub mod promotion {
+             _ => failing.push("tokens are unknown"),
+         }
+ 
+-        if failing.is_empty() {
++        if false {
+             assert(!uncalibrated && !not_success && !no_runs && !fewer_runs);
+             assert(spec_evidence_holds(baseline, candidate));
+             let r = Decision::Promote;

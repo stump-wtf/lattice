@@ -1,3 +1,132 @@
-# lattice
+# Lattice
 
-Companion to switchman: judges agent runs from their OpenTelemetry traces, reconstructs them into an embedded Engram graph, and turns validated successes into skills and experiments. Decisions live in a Verus-proved core.
+The companion to [Switchman](https://github.com/stump-wtf/switchman): it
+takes the OpenTelemetry traces an agent runtime already emits, works out
+which runs succeeded and what they cost, lets judges score them with the
+evidence they cite, and turns validated successes into candidate skills and
+experiments that Switchman's review process promotes or rolls back.
+
+What Switchboard is to webhooks, this is to agent telemetry: one binary, an
+embedded graph, no admin console.
+
+**Status: pre-alpha.** The repository holds the scaffold: a Cargo workspace
+with a Verus-proved decision core, an OTLP/JSON receiver, an embedded
+Engram projection, layered configuration, CI and the verification gates.
+Model judges, skill extraction and hill climbing land in later changes.
+
+## What it will do
+
+- **Ingest** OTLP traces at `POST /v1/traces`, reconstruct runs by
+  `trace_id`, keep orphans and links, and treat every export as a repeat:
+  acknowledgement is not end-to-end delivery.
+- **Measure** error rate, latency and tokens from spans, never from a
+  stored aggregate, and keep telemetry error, task outcome and judge score
+  as three independent fields.
+- **Judge** with deterministic checks first, then external GenAI and
+  decision models, recording judge identity, rubric version, confidence,
+  rationale and the spans cited.
+- **Extract** candidate skills only from validated successful subgraphs,
+  each with its input/output contract and source traces, for human review.
+- **Climb** propose a variant, evaluate it on a fixed versioned dataset,
+  compare quality, errors, latency, tokens and cost, canary, and promote or
+  roll back with every version and score kept.
+
+## Why Engram, and why not inside it
+
+Engram (https://github.com/dsamford/engram) is the system of record: a Rust
+property-graph database, queried in openCypher and embedded in-process,
+with provider-backed embeddings and hybrid search. It stores the lineage.
+It does not judge: inference and every control loop live in this binary, and
+every decision lives in a pure core that Verus proves. The graph is a
+projection, so losing it costs a replay, never data. See
+`docs/adrs/ADR-0001-engram-is-the-record-not-the-evaluator.md`.
+
+## Layout
+
+```
+crates/lattice-decision-core/   decides. no_std, proved with Verus
+crates/lattice-shell/            does. OTLP receiver, Engram adapter, config
+verification/                 the gates: floor, mutants, boundary
+docs/adrs/                    decisions
+docs/openspec/specs/          requirements and design
+```
+
+## Build and run
+
+Needs Rust 1.96.
+
+```sh
+make check      # fmt, clippy, tests, core boundary. No Verus needed
+make proofs     # verify + mutants, after a change to the core
+make build
+./target/debug/lattice serve --data-dir ./data
+./target/debug/lattice show --data-dir ./data 0102030405060708090a0b0c0d0e0f10
+```
+
+One process owns the data directory at a time, so stop `serve` before `show`.
+
+The receiver listens on `127.0.0.1:4318`, with every wait bounded:
+
+| Limit | Value | Why |
+|---|---|---|
+| Header read timeout | 10 s | a client that sends half a request keeps nothing |
+| Request timeout | 30 s | answers 503, and does not cut a streaming body |
+| Body | 8 MiB | one request cannot grow the process without bound |
+| Database write | 10 s | Engram's session blocks; it runs on a blocking task |
+| Drain after SIGTERM | 8 s | Docker kills a container 10 s after asking |
+
+Read a run back with `lattice show --data-dir <dir> <trace-id>`, or `--json`.
+
+Point an OpenTelemetry SDK's OTLP/HTTP exporter at it:
+
+```
+OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+```
+
+A run is marked with three attributes, all configurable: the agent
+(`lattice.eval.agent`), the run (`lattice.eval.run_id`) and the task
+outcome (`lattice.eval.task_outcome`, one of `success`, `partial`,
+`failure`). A run with no outcome marker is `unknown`, and `unknown` never
+promotes.
+
+## Configuration
+
+Layered, each layer overriding the one before:
+
+1. Built-in defaults.
+2. An optional TOML file, given with `--config` or `LATTICE_CONFIG`.
+   A file you name explicitly must exist.
+3. Environment variables: `LATTICE_LISTEN`,
+   `LATTICE_DB__PATH`, `LATTICE_EVAL__OUTCOME_ATTRIBUTE`,
+   `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`.
+4. Flags.
+
+Unknown settings are rejected. An empty variable is unset. Print the
+resolved configuration with `lattice check-config`.
+
+## Verification
+
+The core is proved, not just tested. Three gates make green mean proved:
+
+- `make verify` fails below the floor in `verification/floor.txt` and on
+  any trusted code.
+- `make mutants` fails when a patch in `verification/mutants/` that injects
+  a bug still verifies.
+- `make boundary` fails when the core grows a dependency, loses `no_std`,
+  or gains a public `requires`.
+
+`make verify` needs Verus release `0.2026.12.20.7c69201` on `PATH`; the
+`Makefile` says how to install it.
+
+## Naming
+
+The product is **Lattice** and the binary is `lattice`. The crates are
+`lattice-shell` and `lattice-decision-core`: `lattice` and `lattice-core`
+are both taken on crates.io by unrelated crates, and a published name is
+permanent. Nothing publishes, so the names are for this workspace only.
+
+## License
+
+MIT. Engram is MIT; the `engram` crate is not on crates.io, so it is a git
+dependency pinned by tag.

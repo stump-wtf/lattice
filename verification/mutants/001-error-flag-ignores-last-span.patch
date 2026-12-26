@@ -1,0 +1,13 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 36c7b62..24998db 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -161,7 +161,7 @@ pub mod outcome {
+                 any_error == spec_any_telemetry_error(observed@.take(index as int)),
+             decreases observed.len() - index,
+         {
+-            if observed[index].telemetry_error {
++            if index + 1 < observed.len() && observed[index].telemetry_error {
+                 any_error = true;
+             }
+             index += 1;

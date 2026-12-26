@@ -1,0 +1,15 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 36c7b62..19d9198 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -632,8 +632,8 @@ pub mod promotion {
+     {
+         let uncalibrated = !baseline.judge_calibrated;
+         let not_success = match candidate.task {
+-            TaskResult::Success => false,
+-            TaskResult::Partial | TaskResult::Failure | TaskResult::Unknown => true,
++            TaskResult::Success | TaskResult::Unknown => false,
++            TaskResult::Partial | TaskResult::Failure => true,
+         };
+         let no_runs = candidate.arm.runs == 0;
+         let fewer_runs = candidate.arm.runs < baseline.arm.runs;

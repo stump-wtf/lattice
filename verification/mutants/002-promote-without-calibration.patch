@@ -1,0 +1,15 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 36c7b62..16a97ff 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -639,9 +639,7 @@ pub mod promotion {
+         let fewer_runs = candidate.arm.runs < baseline.arm.runs;
+         let mut failing: Vec<&'static str> = Vec::new();
+ 
+-        if uncalibrated {
+-            failing.push("judge not calibrated");
+-        }
++
+         if not_success {
+             failing.push("task outcome is not a success");
+         }
