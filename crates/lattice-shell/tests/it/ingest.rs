@@ -125,25 +125,90 @@ fn an_array_attribute_is_read_as_json() {
     );
 }
 
+/// An export as an SDK writes it, with array attributes: a top-level
+/// array, an array holding an array, and an empty array.
+fn export_with_arrays() -> &'static str {
+    r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"crush"}}]},"scopeSpans":[{"scope":{"name":"gen_ai"},"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"chat gpt-5","kind":1,"startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"gpt-5"}},{"key":"gen_ai.input.messages","value":{"arrayValue":{"values":[{"stringValue":"hello"},{"arrayValue":{"values":[{"stringValue":"nested"},{"boolValue":true}]}},{"arrayValue":{"values":[]}}]}}},{"key":"gen_ai.usage.total_tokens","value":{"intValue":1234}}]}]}]}]}"#
+}
+
 #[test]
-fn a_marker_is_read_from_every_scalar_type() {
+fn an_export_from_an_sdk_with_arrays_is_accepted() {
+    let body = export_with_arrays();
+    let decoded = otel::decode(body.as_bytes())
+        .unwrap_or_else(|error| panic!("an export with arrays is not malformed: {error:?}"));
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    let texts: Vec<_> = traces[0].spans[0]
+        .attributes
+        .iter()
+        .flatten()
+        .map(|entry| entry.value.as_ref().and_then(|value| value.text()))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            Some("gpt-5".to_string()),
+            Some(r#"["hello",["nested",true],[]]"#.to_string()),
+            Some("1234".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_marker_is_read_from_a_string_or_an_integer() {
     use serde_json::json;
     let mut config = Config::default();
     config.eval.agent_attribute = "k".to_string();
-    for value in [
-        json!({"stringValue": "crush"}),
-        json!({"intValue": "42"}),
-        json!({"boolValue": true}),
-        json!({"doubleValue": 1.5}),
+    for (value, want) in [
+        (json!({"stringValue": "crush"}), "crush"),
+        (json!({"intValue": "42"}), "42"),
     ] {
         let decoded = otel::decode(&export_with_attribute("k", value.clone())).unwrap();
         let traces = otel::group(&decoded, &config.eval);
-        let text = value.to_string();
-        assert!(traces[0].agent.is_some(), "the marker {text} is read");
+        assert_eq!(traces[0].agent.as_deref(), Some(want), "from {value}");
     }
-    let decoded = otel::decode(&export_with_attribute("k", serde_json::json!({}))).unwrap();
-    let traces = otel::group(&decoded, &config.eval);
-    assert_eq!(traces[0].agent, None, "an empty value is no marker");
+}
+
+#[test]
+fn a_marker_that_carries_content_is_not_an_id() {
+    use serde_json::json;
+    let mut config = Config::default();
+    config.eval.agent_attribute = "k".to_string();
+    config.eval.run_attribute = "k".to_string();
+    for value in [
+        json!({"boolValue": true}),
+        json!({"doubleValue": 7.0}),
+        json!({"arrayValue": {"values": [{"stringValue": "crush"}]}}),
+        json!({"arrayValue": {"values": []}}),
+        json!({}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("k", value.clone())).unwrap();
+        let traces = otel::group(&decoded, &config.eval);
+        assert_eq!(traces[0].agent, None, "{value} is not an agent id");
+        assert_eq!(traces[0].run, None, "{value} is not a run id");
+    }
+}
+
+#[test]
+fn an_error_type_must_be_a_non_empty_string() {
+    use serde_json::json;
+    for (value, is_error) in [
+        (json!({"stringValue": "timeout"}), true),
+        (json!({"stringValue": ""}), false),
+        (json!({"boolValue": false}), false),
+        (json!({"intValue": 0}), false),
+        (
+            json!({"arrayValue": {"values": [{"stringValue": "timeout"}]}}),
+            false,
+        ),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("error.type", value.clone())).unwrap();
+        assert_eq!(
+            otel::telemetry_error(&decoded.spans[0]),
+            is_error,
+            "error.type of {value}"
+        );
+    }
 }
 
 #[test]

@@ -172,6 +172,13 @@ impl AnyValue {
         Some(serde_json::Value::Array(items.iter().map(|item| item.json()).collect()).to_string())
     }
 
+    /// The value as an identifier, for the run markers: a string, or an
+    /// integer in its text form. `None` for any other type, so a value
+    /// that carries content, as an array does, is never read as an id.
+    fn identifier(&self) -> Option<String> {
+        self.string_value.clone().or_else(|| self.int_value.clone())
+    }
+
     /// The value as JSON, for an array's elements: `null` when it is empty.
     fn json(&self) -> serde_json::Value {
         if let Some(text) = &self.string_value {
@@ -330,14 +337,20 @@ pub fn observe(trace: &Trace) -> Vec<Observation> {
 }
 
 /// Whether a span recorded an error: its status is `Error`, or it carries
-/// `error.type`.
+/// `error.type` as a non-empty string. A `false` or a `0` under that key
+/// is not an error type.
 ///
 /// Governing: ADR-0002, REQ-001.
 pub fn telemetry_error(span: &SpanRecord) -> bool {
     span.status
         .as_ref()
         .is_some_and(|status| status.code == Some(2))
-        || attribute_on(span, "error.type").is_some()
+        || find(span.attributes.as_deref().unwrap_or_default(), "error.type").is_some_and(|value| {
+            value
+                .string_value
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+        })
 }
 
 /// The tokens a span reported: the total when it gives one, else input plus
@@ -411,30 +424,37 @@ fn parse_nanos(text: &str) -> Option<u128> {
     text.parse::<u128>().ok()
 }
 
-/// A run marker: from any span of the trace, else from any of their resources.
+/// A run marker: from any span of the trace, else from any of their
+/// resources. Only a string or an integer value is a marker.
 fn marker(spans: &[SpanRecord], name: &str) -> Option<String> {
     spans
         .iter()
-        .find_map(|span| attribute_on(span, name))
+        .find_map(|span| find(span.attributes.as_deref().unwrap_or_default(), name)?.identifier())
         .or_else(|| {
             spans
                 .iter()
-                .find_map(|span| find(&span.resource, name)?.text())
+                .find_map(|span| find(&span.resource, name)?.identifier())
         })
-}
-
-fn attribute_on(span: &SpanRecord, name: &str) -> Option<String> {
-    find(span.attributes.as_ref()?, name)?.text()
 }
 
 fn integer_on(span: &SpanRecord, name: &str) -> Option<u64> {
     let value = find(span.attributes.as_ref()?, name)?;
-    value
+    let parsed = value
         .int_value
         .as_ref()
-        .or(value.string_value.as_ref())?
-        .parse()
-        .ok()
+        .or(value.string_value.as_ref())
+        .and_then(|text| text.parse().ok());
+    parsed.or_else(|| {
+        // A count a runtime sent as a double, `1234.0`, is still a count.
+        value
+            .double_value
+            .filter(|double| double.fract() == 0.0)
+            .and_then(|double| {
+                (0.0..=u64::MAX as f64)
+                    .contains(&double)
+                    .then_some(double as u64)
+            })
+    })
 }
 
 fn find<'a>(attributes: &'a [KeyValue], name: &str) -> Option<&'a AnyValue> {
