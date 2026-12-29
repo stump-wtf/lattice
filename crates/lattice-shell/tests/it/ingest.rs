@@ -565,3 +565,177 @@ fn an_evaluation_is_linked_to_the_spans_it_cites_once() {
         .unwrap();
     assert_eq!(unscored, [["abstained"]], "an abstention is not a zero");
 }
+
+/// @joestump 12/28/2026 - An export posted with every content key, on the
+///   span as a string, an integer and an array, and on the resource as a
+///   string. Each value is unique to its key.
+fn export_with_content() -> Vec<u8> {
+    use serde_json::json;
+    let secret = |key: &str, form: usize| format!("SECRET-{form}-{key}");
+    let value = |key: &str, form: usize| match form {
+        0 => json!({"stringValue": secret(key, form)}),
+        1 => json!({"intValue": format!("9{}{}7", form, key.len())}),
+        _ => json!({"arrayValue": {"values": [
+            {"stringValue": secret(key, form)},
+            {"intValue": "9191919191919191919"},
+        ]}}),
+    };
+    let mut spans = Vec::new();
+    for form in 0..3 {
+        let attributes: Vec<serde_json::Value> = otel::CONTENT_KEYS
+            .iter()
+            .chain(
+                [
+                    "http.request.header.authorization",
+                    "http.request.headers.cookie",
+                ]
+                .iter(),
+            )
+            .map(|key| json!({"key": key, "value": value(key, form)}))
+            .collect();
+        spans.push(json!({
+            "traceId": "0102030405060708090a0b0c0d0e0f10",
+            "spanId": format!("{form:016x}"),
+            "parentSpanId": "ffffffffffffffff",
+            "name": "agent.turn",
+            "attributes": attributes,
+        }));
+    }
+    let resource: Vec<serde_json::Value> = otel::CONTENT_KEYS
+        .iter()
+        .map(|key| json!({"key": key, "value": {"stringValue": secret(key, 9)}}))
+        .collect();
+    json!({"resourceSpans": [{
+        "resource": {"attributes": resource},
+        "scopeSpans": [{"spans": spans}],
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
+#[tokio::test]
+async fn no_message_content_or_secret_reaches_a_span_or_a_run() {
+    let secret = |key: &str, form: usize| format!("SECRET-{form}-{key}");
+    let keys: Vec<&str> = otel::CONTENT_KEYS
+        .iter()
+        .copied()
+        .chain([
+            "http.request.header.authorization",
+            "http.request.headers.cookie",
+        ])
+        .collect();
+    for key in &keys {
+        assert!(otel::is_content_key(key), "{key} is content");
+    }
+    for kept in [
+        "service.name",
+        "lattice.eval.agent",
+        "http.request.method",
+        "output.tokens",
+    ] {
+        assert!(!otel::is_content_key(kept), "{kept} is not content");
+    }
+
+    // The decoder: the entry stays, its value is gone, from span and resource.
+    let decoded = otel::decode(&export_with_content()).unwrap();
+    for span in &decoded.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if is_content(entry) {
+                assert!(entry.value.is_none(), "{} kept a value", entry.key);
+            }
+        }
+    }
+
+    // Through the front door, and back out of the graph.
+    let app = super::common::app();
+    let store = app.store.clone();
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(export_with_content()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    for (label, count) in [("Span", 3), ("Run", 1)] {
+        let rows = store.query(&format!("MATCH (n:{label}) RETURN n")).unwrap();
+        assert_eq!(rows.len(), count, "the {label}s written");
+        for row in &rows {
+            for cell in row {
+                for key in &keys {
+                    for form in [0usize, 9] {
+                        assert!(
+                            !cell.contains(&secret(key, form)),
+                            "{label} carries {}",
+                            secret(key, form)
+                        );
+                    }
+                }
+                assert!(
+                    !cell.contains("9191919191919191919"),
+                    "{label} carries an array"
+                );
+            }
+        }
+    }
+    // The markers beside the content are untouched, so the run is still read.
+    let rows = store
+        .query("MATCH (r:Run) RETURN r.trace_id, r.task_outcome, count { (r)-[:CONTAINS]->() }")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0], "0102030405060708090a0b0c0d0e0f10");
+    assert_eq!(rows[0][2], "3");
+}
+
+fn is_content(entry: &otel::KeyValue) -> bool {
+    otel::is_content_key(&entry.key)
+}
+
+/// The keys of the nodes one export writes, exactly. A span without a token
+/// count has no `tokens` property, so the set is read from a trace that has
+/// none: the tightest the store ever writes.
+#[test]
+fn every_property_the_store_writes_is_on_the_allowlist() {
+    let dir = temp_dir("allowlist");
+    let store = Store::open(Some(&dir)).unwrap();
+    let decoded = otel::decode(&super::common::export("success")).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    store.write_trace(&traces[0]).unwrap();
+    let keys = |label: &'static str| {
+        let rows = store
+            .query(&format!(
+                "MATCH (n:{label}) UNWIND keys(n) AS k RETURN DISTINCT k ORDER BY k"
+            ))
+            .unwrap();
+        rows.iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<String>>()
+    };
+    let span_keys = keys("Span");
+    let run_keys = keys("Run");
+    store.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        span_keys,
+        [
+            "end_ns",
+            "name",
+            "ordinal",
+            "parent_span_id",
+            "span_id",
+            "start_ns",
+            "telemetry_error",
+            "trace_id",
+        ]
+    );
+    assert_eq!(
+        run_keys,
+        [
+            "created_at",
+            "run_id",
+            "task_outcome",
+            "telemetry_error",
+            "trace_id"
+        ]
+    );
+}

@@ -28,6 +28,15 @@
 //!   string or an integer only, `error.type` a non-empty string only, and
 //!   a token count may be an integral double.
 //!
+//! @joestump 12/28/2026 - Message content and secrets are dropped in
+//!   `decode`, before any write, from span and resource attributes alike.
+//!   Engram is the record and the graph is a projection (ADR-0001): a prompt,
+//!   a completion or a header is content, and content is never projected.
+//!   The list is `CONTENT_KEYS`; a marker that is itself on the list, such as
+//!   `input`, is no longer read, so a deployment must not name a marker that
+//!   way. The key survives with its value emptied, so a run still shows that
+//!   content was there and is not.
+//!
 //! @joestump-agent 12/28/2026 - A double also reads from a decimal string,
 //!   the other form proto3 JSON allows; one sent that way refused the
 //!   whole export.
@@ -310,7 +319,65 @@ pub fn decode(body: &[u8]) -> Result<Export, Error> {
             )));
         }
     }
-    Ok(Export { spans })
+    let mut export = Export { spans };
+    strip_content(&mut export);
+    Ok(export)
+}
+
+/// The attribute keys whose value is message content or a secret. Each is
+/// dropped from every span and resource before the export leaves `decode`.
+/// `gen_ai.*` are the OpenLLM semantic conventions; the bare names are what
+/// agent harnesses put on their own spans; `authorization` and `api_key`
+/// are sent as attributes by clients that forget they are secrets.
+pub const CONTENT_KEYS: [&str; 12] = [
+    "gen_ai.input_messages",
+    "gen_ai.output_messages",
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "prompt",
+    "completion",
+    "messages",
+    "input",
+    "output",
+    "headers",
+    "authorization",
+    "api_key",
+];
+
+/// The key prefixes under which HTTP headers travel, authorization first.
+const CONTENT_KEY_PREFIXES: [&str; 2] = ["http.request.header.", "http.request.headers."];
+
+/// Whether an attribute key holds message content or a secret.
+pub fn is_content_key(key: &str) -> bool {
+    CONTENT_KEYS.contains(&key)
+        || CONTENT_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Empties every attribute on every span and resource whose key is on the
+/// list. The value is dropped, not the entry, so a marker or a token count
+/// on another key is untouched whatever its type.
+///
+/// Governing: ADR-0001, no content or secret is projected.
+pub fn strip_content(export: &mut Export) {
+    for span in &mut export.spans {
+        let mut resource = Vec::clone(&span.resource);
+        clear(&mut resource);
+        span.resource = Arc::new(resource);
+        if let Some(attributes) = span.attributes.as_mut() {
+            clear(attributes);
+        }
+    }
+}
+
+/// Empties the values of the listed keys in one attribute list.
+fn clear(attributes: &mut [KeyValue]) {
+    for entry in attributes.iter_mut() {
+        if is_content_key(&entry.key) {
+            entry.value = None;
+        }
+    }
 }
 
 /// The spans of one trace, grouped, with the run markers read from them.
