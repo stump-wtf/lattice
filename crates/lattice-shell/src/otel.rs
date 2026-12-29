@@ -15,6 +15,12 @@
 //!   export. Each span keeps its own resource, so a batch from two agents is
 //!   no longer credited to the first. Token counts are read from the integer
 //!   form, where they are sent; they were read from the string form only.
+//!
+//! @joestump-agent 12/28/2026 - Every attribute value type decodes. A
+//!   boolean, a double and an array were dropped, so a run marker sent in
+//!   one of them was never read. A value now has a text form whatever its
+//!   type; an array reads as JSON. Bytes and key-value lists are still not
+//!   decoded: no marker is sent in one, and they have no text form.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -122,6 +128,65 @@ pub struct AnyValue {
     /// Integer form, in decimal.
     #[serde(default, deserialize_with = "decimal")]
     pub int_value: Option<String>,
+    /// Boolean form.
+    #[serde(default)]
+    pub bool_value: Option<bool>,
+    /// Floating-point form.
+    #[serde(default)]
+    pub double_value: Option<f64>,
+    /// Array form, of values of any type.
+    #[serde(default)]
+    pub array_value: Option<Vec<AnyValue>>,
+}
+
+impl AnyValue {
+    /// The value as text, so a caller reads a marker without asking what
+    /// type the runtime put it in. A scalar is itself; an array is JSON,
+    /// each element by the same rule and an empty one `null`. `None` when
+    /// the value is empty or of a type that is not decoded. When a value
+    /// carries more than one form, which no SDK sends, the first in OTLP's
+    /// order wins.
+    pub fn text(&self) -> Option<String> {
+        if let Some(text) = &self.string_value {
+            return Some(text.clone());
+        }
+        if let Some(int) = &self.int_value {
+            return Some(int.clone());
+        }
+        if let Some(flag) = self.bool_value {
+            return Some(flag.to_string());
+        }
+        if let Some(double) = self.double_value {
+            return Some(double.to_string());
+        }
+        let items = self.array_value.as_ref()?;
+        Some(serde_json::Value::Array(items.iter().map(|item| item.json()).collect()).to_string())
+    }
+
+    /// The value as JSON, for an array's elements: `null` when it is empty.
+    fn json(&self) -> serde_json::Value {
+        if let Some(text) = &self.string_value {
+            return serde_json::Value::String(text.clone());
+        }
+        if let Some(int) = &self.int_value {
+            return int
+                .parse::<i64>()
+                .map(|int| serde_json::Value::Number(int.into()))
+                .unwrap_or_else(|_| serde_json::Value::String(int.clone()));
+        }
+        if let Some(flag) = self.bool_value {
+            return serde_json::Value::Bool(flag);
+        }
+        if let Some(double) = self.double_value {
+            return serde_json::Number::from_f64(double)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null);
+        }
+        self.array_value
+            .as_ref()
+            .map(|items| serde_json::Value::Array(items.iter().map(Self::json).collect()))
+            .unwrap_or(serde_json::Value::Null)
+    }
 }
 
 /// Reads a 64-bit integer in either form proto3 JSON allows, a decimal
@@ -345,12 +410,12 @@ fn marker(spans: &[SpanRecord], name: &str) -> Option<String> {
         .or_else(|| {
             spans
                 .iter()
-                .find_map(|span| find(&span.resource, name)?.string_value.clone())
+                .find_map(|span| find(&span.resource, name)?.text())
         })
 }
 
 fn attribute_on(span: &SpanRecord, name: &str) -> Option<String> {
-    find(span.attributes.as_ref()?, name)?.string_value.clone()
+    find(span.attributes.as_ref()?, name)?.text()
 }
 
 fn integer_on(span: &SpanRecord, name: &str) -> Option<u64> {

@@ -54,6 +54,136 @@ fn an_unmarked_trace_is_unknown_not_failed() {
     );
 }
 
+/// An export of one span whose only attribute is `key`, set to `value`.
+fn export_with_attribute(key: &str, value: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "resourceSpans": [{"scopeSpans": [{"spans": [{
+            "traceId": "0102030405060708090a0b0c0d0e0f10",
+            "spanId": "0102030405060708",
+            "name": "agent.run",
+            "startTimeUnixNano": "1",
+            "endTimeUnixNano": "2",
+            "attributes": [{"key": key, "value": value}],
+        }]}]}],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The value of `key` on the trace's first span, read back as text, or
+/// `None` when the decoder dropped it.
+fn attribute_text(value: serde_json::Value) -> Option<String> {
+    let decoded = otel::decode(&export_with_attribute("k", value)).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    traces[0].spans[0]
+        .attributes
+        .as_ref()?
+        .first()?
+        .value
+        .as_ref()?
+        .text()
+}
+
+#[test]
+fn every_scalar_attribute_type_is_read_as_text() {
+    use serde_json::json;
+    let got = [
+        attribute_text(json!({"stringValue": "gpt"})),
+        attribute_text(json!({"intValue": "42"})),
+        attribute_text(json!({"intValue": 42})),
+        attribute_text(json!({"boolValue": true})),
+        attribute_text(json!({"doubleValue": 1.5})),
+        attribute_text(json!({})),
+    ];
+    let want = [
+        Some("gpt".to_string()),
+        Some("42".to_string()),
+        Some("42".to_string()),
+        Some("true".to_string()),
+        Some("1.5".to_string()),
+        None,
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn an_array_attribute_is_read_as_json() {
+    let got = attribute_text(serde_json::json!({
+        "arrayValue": [
+            {"stringValue": "gpt"},
+            {"intValue": "7"},
+            {"boolValue": false},
+            {"doubleValue": 0.25},
+            {"arrayValue": [{"stringValue": "nested"}]},
+            {},
+        ]
+    }));
+    assert_eq!(
+        got.as_deref(),
+        Some(r#"["gpt",7,false,0.25,["nested"],null]"#)
+    );
+}
+
+#[test]
+fn a_marker_is_read_from_every_scalar_type() {
+    use serde_json::json;
+    let mut config = Config::default();
+    config.eval.agent_attribute = "k".to_string();
+    for value in [
+        json!({"stringValue": "crush"}),
+        json!({"intValue": "42"}),
+        json!({"boolValue": true}),
+        json!({"doubleValue": 1.5}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("k", value.clone())).unwrap();
+        let traces = otel::group(&decoded, &config.eval);
+        let text = value.to_string();
+        assert!(traces[0].agent.is_some(), "the marker {text} is read");
+    }
+    let decoded = otel::decode(&export_with_attribute("k", serde_json::json!({}))).unwrap();
+    let traces = otel::group(&decoded, &config.eval);
+    assert_eq!(traces[0].agent, None, "an empty value is no marker");
+}
+
+#[test]
+fn an_int_token_count_is_observed() {
+    use serde_json::json;
+    for value in [json!({"intValue": "1234"}), json!({"stringValue": "1234"})] {
+        let decoded = otel::decode(&export_with_attribute(
+            "gen_ai.usage.total_tokens",
+            value.clone(),
+        ))
+        .unwrap();
+        let traces = otel::group(&decoded, &Config::default().eval);
+        let observed = otel::observe(&traces[0]);
+        assert_eq!(observed[0].tokens, Some(1234), "tokens from {value}");
+    }
+}
+
+#[test]
+fn a_marker_that_is_not_a_string_is_not_an_outcome() {
+    use serde_json::json;
+    for value in [
+        json!({"boolValue": true}),
+        json!({"intValue": "2"}),
+        json!({"doubleValue": 1.0}),
+        json!({"arrayValue": [{"stringValue": "success"}]}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute(
+            "lattice.eval.task_outcome",
+            value.clone(),
+        ))
+        .unwrap();
+        let traces = otel::group(&decoded, &Config::default().eval);
+        assert_eq!(
+            traces[0].outcome,
+            lattice_decision_core::outcome::TaskResult::Unknown,
+            "a {value} marker is not evidence of a failure"
+        );
+    }
+}
+
 #[test]
 fn an_export_lands_in_the_graph_and_survives_a_restart() {
     let dir = temp_dir("durable");

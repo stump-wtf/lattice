@@ -43,3 +43,68 @@ proptest! {
         prop_assert_eq!(observed[0].duration_ns, u128::from(end.max(start) - start));
     }
 }
+
+/// One attribute value, in the shapes OTLP/JSON has.
+#[derive(Debug, Clone)]
+enum Shape {
+    Empty,
+    Str(String),
+    Int(i64),
+    Flag(bool),
+    Double(f64),
+    List(Vec<Shape>),
+}
+
+impl Shape {
+    /// Whether the value holds anything at all.
+    fn is_empty(&self) -> bool {
+        matches!(self, Shape::Empty)
+    }
+
+    /// The value as OTLP/JSON writes it.
+    fn json(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Shape::Empty => json!({}),
+            Shape::Str(text) => json!({"stringValue": text}),
+            Shape::Int(int) => json!({"intValue": int.to_string()}),
+            Shape::Flag(flag) => json!({"boolValue": flag}),
+            Shape::Double(double) => json!({"doubleValue": double}),
+            Shape::List(items) => {
+                json!({"arrayValue": items.iter().map(Shape::json).collect::<Vec<_>>()})
+            }
+        }
+    }
+}
+
+fn shape() -> impl Strategy<Value = Shape> {
+    prop_oneof![
+        Just(Shape::Empty),
+        any::<String>().prop_map(Shape::Str),
+        any::<i64>().prop_map(Shape::Int),
+        any::<bool>().prop_map(Shape::Flag),
+        prop::num::f64::NORMAL.prop_map(Shape::Double),
+    ]
+    .prop_recursive(3, 8, 4, |item| {
+        prop::collection::vec(item, 0..4).prop_map(Shape::List)
+    })
+}
+
+proptest! {
+    #[test]
+    fn an_attribute_of_any_shape_is_text_unless_empty(shape in shape()) {
+        let body = serde_json::json!({
+            "resourceSpans": [{"scopeSpans": [{"spans": [{
+                "traceId": "0102030405060708090a0b0c0d0e0f10",
+                "spanId": "0102030405060708",
+                "attributes": [{"key": "k", "value": shape.json()}],
+            }]}]}],
+        });
+        let decoded = otel::decode(body.to_string().as_bytes()).unwrap();
+        let value = &decoded.spans[0].attributes.as_ref().unwrap()[0].value;
+        prop_assert_eq!(
+            value.as_ref().and_then(|value| value.text()).is_some(),
+            !shape.is_empty()
+        );
+    }
+}
