@@ -16,11 +16,17 @@
 //!   no longer credited to the first. Token counts are read from the integer
 //!   form, where they are sent; they were read from the string form only.
 //!
-//! @joestump-agent 12/28/2026 - Every attribute value type decodes. A
+//! @joestump 12/28/2026 - Every attribute value type decodes. A
 //!   boolean, a double and an array were dropped, so a run marker sent in
 //!   one of them was never read. A value now has a text form whatever its
 //!   type; an array reads as JSON. Bytes and key-value lists are still not
-//!   decoded: no marker is sent in one, and they have no text form.
+//! decoded: no marker is sent in one, and they have no text form.
+//!
+//! @joestump 12/28/2026 - An array is read in the shape OTLP/JSON puts on
+//!   the wire, `arrayValue` holding `values`; the bare list no SDK sends
+//!   made a real export with an array fail to decode. A run marker is a
+//!   string or an integer only, `error.type` a non-empty string only, and
+//!   a token count may be an integral double.
 use std::collections::HashMap;
 use std::sync::Arc;
 
