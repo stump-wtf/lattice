@@ -183,9 +183,22 @@ impl Config {
         toml::from_str(&text).map_err(|source| Error::Config {
             source: ConfigError::Parse {
                 path: path.clone(),
-                source,
+                message: parse_message(&text, &source),
             },
         })
+    }
+}
+
+/// Describes a parse failure without the source line it points at, which may
+/// hold a secret such as `embedding.api_key`.
+fn parse_message(text: &str, error: &toml::de::Error) -> String {
+    match error.span() {
+        Some(span) => {
+            let before = text.get(..span.start).unwrap_or("");
+            let line = before.matches('\n').count() + 1;
+            format!("{} (line {line})", error.message())
+        }
+        None => error.message().to_string(),
     }
 }
 
@@ -324,6 +337,20 @@ mod tests {
         let error = Config::resolve(Some(&path), no_env).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(error, Error::Config { .. }));
+    }
+
+    #[test]
+    fn a_parse_error_does_not_echo_the_offending_line() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.toml");
+        std::fs::write(&path, "[embedding]\napi_keyy = \"sk-test-secret\"\n").unwrap();
+        let error = Config::resolve(Some(&path), no_env).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = error.to_string();
+        assert!(!text.contains("sk-test-secret"), "{text}");
+        assert!(text.contains("api_keyy"), "{text}");
+        assert!(text.contains("line 2"), "{text}");
     }
 
     #[test]

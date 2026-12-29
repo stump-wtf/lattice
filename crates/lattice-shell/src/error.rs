@@ -164,12 +164,10 @@ pub enum ConfigError {
         path: PathBuf,
         source: std::io::Error,
     },
-    /// The file was not valid TOML for this configuration.
-    #[error("could not parse {path}: {source}")]
-    Parse {
-        path: PathBuf,
-        source: toml::de::Error,
-    },
+    /// The file was not valid TOML for this configuration. The offending
+    /// line is not repeated, as it may hold a key.
+    #[error("could not parse {path}: {message}")]
+    Parse { path: PathBuf, message: String },
     /// An environment variable did not parse.
     #[error("{name}: {message}")]
     Variable { name: String, message: String },
