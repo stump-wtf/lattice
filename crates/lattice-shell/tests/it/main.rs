@@ -6,6 +6,8 @@
 //!   with one table per route, the server tests use a real listener on
 //!   port 0 with a deadline, and the commands run the built binary with
 //!   none of the developer's own settings.
+//! @joestump 12/29/2026 - The test app carries a writer token, and helpers
+//!   build apps with zero, one or many tokens.
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -23,17 +25,37 @@ mod parse;
 mod common {
     use std::time::Duration;
 
+    use lattice_shell::config::{Config, WriterToken};
     use lattice_shell::http::App;
     use lattice_shell::store::Store;
     use tokio_util::sync::CancellationToken;
 
-    /// An `App` over an in-memory database and default settings.
+    /// The writer name and token the default test app accepts.
+    pub const WRITER: &str = "test-writer";
+    pub const TOKEN: &str = "test-writer-token";
+
+    /// An `App` over an in-memory database and one writer token.
     pub fn app() -> App {
-        App {
-            config: lattice_shell::config::Config::default(),
-            store: Store::open(None).unwrap(),
-            stop: CancellationToken::new(),
-        }
+        app_with_tokens(&[(WRITER, TOKEN)])
+    }
+
+    /// An `App` with no writer token. Only loopback startup may use it, and
+    /// every route except `/healthz` still refuses writes.
+    pub fn app_without_tokens() -> App {
+        app_with_tokens(&[])
+    }
+
+    /// An `App` with the given named writer tokens.
+    pub fn app_with_tokens(tokens: &[(&str, &str)]) -> App {
+        let mut config = Config::default();
+        config.auth.writer_tokens = tokens
+            .iter()
+            .map(|(name, value)| WriterToken {
+                name: (*name).to_string(),
+                value: (*value).to_string(),
+            })
+            .collect();
+        App::new(config, Store::open(None).unwrap())
     }
 
     /// A two-span trace whose root carries the three run markers.

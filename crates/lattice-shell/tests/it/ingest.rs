@@ -1,5 +1,8 @@
 //! The ingest proof: an export decoded, grouped, projected, and read back
 //! with openCypher after a restart, plus the server through a real socket.
+//!
+//! @joestump 12/29/2026 - The socket client presents the test writer token,
+//!   and a refused request is answered before its body is sent.
 use axum::http::StatusCode;
 use lattice_shell::config::Config;
 use lattice_shell::otel::{self, Trace};
@@ -311,7 +314,7 @@ fn an_export_lands_in_the_graph_and_survives_a_restart() {
     let body = super::common::export("success");
     let decoded = otel::decode(&body).unwrap();
     let traces = otel::group(&decoded, &Config::default().eval);
-    let writes = store.write_trace(&traces[0]).unwrap();
+    let writes = store.write_trace(&traces[0], None).unwrap();
     assert_eq!(writes.written, 4, "an agent, a run and two spans");
     store.close().unwrap();
 
@@ -364,7 +367,8 @@ async fn the_server_accepts_over_a_real_socket() {
 async fn reqwest_free_post(addr: std::net::SocketAddr, body: &[u8]) -> StatusCode {
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let head = format!(
-        "POST /v1/traces HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        "POST /v1/traces HTTP/1.1\r\nhost: {addr}\r\ncontent-type: application/json\r\nauthorization: Bearer {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        super::common::TOKEN,
         body.len()
     );
     stream.write_all(head.as_bytes()).await.unwrap();
@@ -375,6 +379,33 @@ async fn reqwest_free_post(addr: std::net::SocketAddr, body: &[u8]) -> StatusCod
         .unwrap();
     let text = String::from_utf8(response).unwrap();
     text.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_request_is_answered_before_its_body_is_sent() {
+    for auth in [None, Some("not-the-token")] {
+        let server = super::common::start().await;
+        let mut stream = tokio::net::TcpStream::connect(server.addr).await.unwrap();
+        let mut head = format!(
+            "POST /v1/traces HTTP/1.1\r\nhost: {}\r\ncontent-type: application/json\r\ncontent-length: 1024\r\nconnection: close\r\n",
+            server.addr
+        );
+        if let Some(token) = auth {
+            head.push_str(&format!("authorization: Bearer {token}\r\n"));
+        }
+        head.push_str("\r\n");
+        stream.write_all(head.as_bytes()).await.unwrap();
+        // No body is written. If the receiver reads it before refusing, this
+        // read waits until the request timeout instead of answering 401.
+        let mut response = Vec::new();
+        super::common::with_deadline(stream.read_to_end(&mut response))
+            .await
+            .unwrap();
+        let text = String::from_utf8(response).unwrap();
+        let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        assert_eq!(status, 401, "{auth:?}: {text}");
+        server.stop().await;
+    }
 }
 
 #[tokio::test]
@@ -438,7 +469,7 @@ fn ingest(store: &Store, spans: &[String]) {
     );
     let decoded = otel::decode(body.as_bytes()).unwrap();
     for trace in otel::group(&decoded, &Config::default().eval) {
-        store.write_trace(&trace).unwrap();
+        store.write_trace(&trace, None).unwrap();
     }
 }
 

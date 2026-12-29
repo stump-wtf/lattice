@@ -60,12 +60,25 @@ sharing no setting with it. Layered: defaults, then an optional TOML file
 (`--config` or `LATTICE_CONFIG`), then the environment, then flags.
 An empty variable is unset. Unknown keys are refused.
 
+`auth.writer_tokens` is a list of named bearer tokens for the trace receiver;
+`LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of
+`{"name":...,"value":...}` objects. Token values are secrets and print as
+`"***"`. With no token configured, `serve` refuses a non-loopback listen
+address at startup; `check-config` still accepts that configuration.
+
+Every route except `/healthz` requires `Authorization: Bearer <token>`
+matching a configured writer token. A missing or wrong token is refused with
+`401` before the body is read. Accepted exports are attributed by token name
+on the `ingested` log line and as `Run.writer_name`.
+
 ## Tests
 
 - `tests/it/main.rs` is one binary with a module per surface: `http`
-  (router via `oneshot`, one table per route), `ingest` (database on disk,
-  real socket, header timeout, shutdown), `cli` (the built binary: exit
-  codes, streams, `--help` snapshots), `parse` (proptest: no input panics).
+  (router via `oneshot`, one table per route, writer-token checks), `ingest`
+  (database on disk, real socket, header timeout, shutdown, refused request
+  answered before the body is sent), `cli` (the built binary: exit codes,
+  streams, `--help` snapshots, loopback startup rule, captured-output secret
+  checks), `parse` (proptest: no input panics).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on

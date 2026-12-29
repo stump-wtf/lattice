@@ -65,7 +65,12 @@ make build
 
 One process owns the data directory at a time, so stop `serve` before `show`.
 
-The receiver listens on `127.0.0.1:4318`, with every wait bounded:
+The receiver listens on `127.0.0.1:4318`. Every route except `/healthz`
+requires `Authorization: Bearer <token>` matching one of the configured
+writer tokens; `/healthz` stays public for liveness probes. A missing or wrong
+token is refused with `401` before the body is read. With no writer token
+configured, `serve` refuses a non-loopback listen address at startup;
+`check-config` still accepts that configuration. Every wait is bounded:
 
 | Limit | Value | Why |
 |---|---|---|
@@ -82,7 +87,30 @@ Point an OpenTelemetry SDK's OTLP/HTTP exporter at it:
 ```
 OTEL_EXPORTER_OTLP_PROTOCOL=http/json
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
+OTEL_EXPORTER_OTLP_HEADERS=Authorization=Bearer <writer-token>
 ```
+
+Configure writer tokens with `auth.writer_tokens` in the TOML file, or with
+`LATTICE_AUTH__WRITER_TOKENS` as a JSON array:
+
+```toml
+[[auth.writer_tokens]]
+name = "crush"
+value = "replace-with-a-secret"
+
+[[auth.writer_tokens]]
+name = "ci"
+value = "replace-with-another-secret"
+```
+
+```sh
+LATTICE_AUTH__WRITER_TOKENS='[{"name":"crush","value":"replace-with-a-secret"}]'
+```
+
+Zero, one, or many tokens are valid configuration. The name is attribution,
+not a role: any valid token may write traces. Accepted exports log the writer
+name and store it as `Run.writer_name`. Token values are never logged or
+printed.
 
 A run is marked with three attributes, all configurable: the agent
 (`lattice.eval.agent`), the run (`lattice.eval.run_id`) and the task
@@ -98,12 +126,15 @@ builds one locally. It listens on port 4318 and keeps the graph in `/data`:
 
 ```sh
 make image
-docker run -d --name lattice -p 127.0.0.1:4318:4318 -v lattice:/data lattice:dev
+docker run -d --name lattice -p 127.0.0.1:4318:4318 \
+  -e LATTICE_AUTH__WRITER_TOKENS='[{"name":"crush","value":"replace-with-a-secret"}]' \
+  -v lattice:/data lattice:dev
 docker stop lattice && docker run --rm -v lattice:/data lattice:dev show <trace-id>
 ```
 
-The receiver has no authentication and no TLS, so publish it on a private
-network only.
+The container binds `0.0.0.0:4318`, so a deployment must configure at least
+one writer token or startup fails. The receiver has no TLS of its own; publish
+it on a private network or behind a TLS-terminating proxy.
 
 ## Configuration
 
@@ -116,12 +147,15 @@ Layered, each layer overriding the one before:
    `LATTICE_DB__PATH`, `LATTICE_EVAL__OUTCOME_ATTRIBUTE`,
    `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`,
    `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
-   `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`.
+   `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
+   `LATTICE_AUTH__WRITER_TOKENS`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
 resolved configuration with `lattice check-config`; it prints the
-embedding key as `"***"`, never as itself.
+embedding key and every writer token value as `"***"`, never as itself.
+`LATTICE_AUTH__WRITER_TOKENS` is a JSON array of `{"name":...,"value":...}`
+objects and overrides the file's `auth.writer_tokens` list.
 
 ### Embeddings
 

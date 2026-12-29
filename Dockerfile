@@ -3,14 +3,13 @@
 # One `lattice` binary on Alpine. Alpine rather than scratch because the
 # HEALTHCHECK needs an HTTP client in the image, and the binary has none.
 #
-# The container listens on every interface and keeps its graph in /data, so
-# mount a volume there. Without LATTICE_DB__PATH the graph lives in memory and
-# is lost on every restart, which is why the image sets it.
-#
-# The receiver has no authentication and no TLS. Publish it on a private
-# network only.
+# The container listens on every interface, so a deployment must set
+# LATTICE_AUTH__WRITER_TOKENS or mount a config with auth.writer_tokens; without
+# one the server refuses to start on this non-loopback address. The receiver
+# has no TLS of its own. Publish it on a private network or behind a TLS proxy.
 #
 # @joestump 12/26/2026 - Added, to deploy Lattice on StumpCloud.
+# @joestump 12/29/2026 - Documented the writer-token requirement.
 
 FROM rust:1.96-alpine AS build
 # mimalloc, Engram's allocator, is C. git fetches Engram and vstd.

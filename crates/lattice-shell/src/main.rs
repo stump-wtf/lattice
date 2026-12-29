@@ -10,16 +10,18 @@
 //!   first. It waited for both, so `docker stop` always ended in SIGKILL with
 //!   the database open. `show` takes `--data-dir`, and refuses to run without
 //!   a database instead of reading an empty in-memory one.
+//!
+//! @joestump 12/29/2026 - `serve` refuses a non-loopback listen address when
+//!   no writer token is configured. `check-config` still accepts that file.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use lattice_shell::config::Config;
-use lattice_shell::error::Error;
+use lattice_shell::error::{ConfigError, Error};
 use lattice_shell::http::{self, App};
 use lattice_shell::store::Store;
-use tokio_util::sync::CancellationToken;
 
 #[derive(Parser)]
 #[command(name = "lattice", version, about)]
@@ -140,16 +142,26 @@ async fn run(config: Config) -> Result<(), Error> {
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|_| Error::Listen(config.listen.clone()))?;
+    let addr = listener
+        .local_addr()
+        .map_err(|_| Error::Listen(config.listen.clone()))?;
+    // Governing: ADR-0004, REQ-002
+    if config.auth.writer_tokens.is_empty() && !addr.ip().is_loopback() {
+        return Err(Error::Config {
+            source: ConfigError::Invalid {
+                setting: "listen",
+                message:
+                    "a non-loopback address requires at least one writer token (auth.writer_tokens)"
+                        .to_string(),
+            },
+        });
+    }
     let store = Store::open(config.db.path.as_deref())?;
     // Installed before the log line, so a signal sent as soon as it appears
     // is handled rather than killing the process.
     let signal = shutdown_signal().map_err(Error::Signals)?;
-    tracing::info!(listen = %config.listen, "serving");
-    let app = App {
-        config,
-        store,
-        stop: CancellationToken::new(),
-    };
+    tracing::info!(listen = %addr, "serving");
+    let app = App::new(config, store);
     let result = http::serve(listener, app.clone(), Box::pin(signal)).await;
     let close = app.store.close().map_err(Error::Database);
     result.map_err(|_| Error::Listen("accept".to_string()))?;
