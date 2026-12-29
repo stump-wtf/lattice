@@ -90,21 +90,39 @@ fn every_scalar_attribute_type_is_read_as_text() {
     use serde_json::json;
     let got = [
         attribute_text(json!({"stringValue": "gpt"})),
-        attribute_text(json!({"intValue": "42"})),
-        attribute_text(json!({"intValue": 42})),
         attribute_text(json!({"boolValue": true})),
+        attribute_text(json!({"intValue": 42})),
+        attribute_text(json!({"intValue": "42"})),
         attribute_text(json!({"doubleValue": 1.5})),
+        attribute_text(json!({"arrayValue": {"values": []}})),
         attribute_text(json!({})),
     ];
     let want = [
         Some("gpt".to_string()),
-        Some("42".to_string()),
-        Some("42".to_string()),
         Some("true".to_string()),
+        Some("42".to_string()),
+        Some("42".to_string()),
         Some("1.5".to_string()),
+        Some("[]".to_string()),
         None,
     ];
     assert_eq!(got, want);
+}
+
+#[test]
+fn a_double_in_proto3_string_form_is_not_a_malformed_export() {
+    use serde_json::json;
+    for (wire, text) in [
+        (json!("NaN"), "NaN"),
+        (json!("Infinity"), "inf"),
+        (json!("-Infinity"), "-inf"),
+    ] {
+        assert_eq!(
+            attribute_text(json!({"doubleValue": wire})).as_deref(),
+            Some(text),
+            "a double sent as {wire}"
+        );
+    }
 }
 
 #[test]
@@ -214,7 +232,12 @@ fn an_error_type_must_be_a_non_empty_string() {
 #[test]
 fn an_int_token_count_is_observed() {
     use serde_json::json;
-    for value in [json!({"intValue": "1234"}), json!({"stringValue": "1234"})] {
+    for value in [
+        json!({"intValue": "1234"}),
+        json!({"stringValue": "1234"}),
+        json!({"doubleValue": 1234.0}),
+        json!({"intValue": 1234}),
+    ] {
         let decoded = otel::decode(&export_with_attribute(
             "gen_ai.usage.total_tokens",
             value.clone(),

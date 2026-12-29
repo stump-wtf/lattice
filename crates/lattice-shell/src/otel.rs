@@ -131,8 +131,9 @@ pub struct AnyValue {
     /// Boolean form.
     #[serde(default)]
     pub bool_value: Option<bool>,
-    /// Floating-point form.
-    #[serde(default)]
+    /// Floating-point form. proto3 JSON also writes the special values
+    /// as the strings `NaN`, `Infinity` and `-Infinity`.
+    #[serde(default, deserialize_with = "floating")]
     pub double_value: Option<f64>,
     /// Array form, of values of any type.
     #[serde(default)]
@@ -149,21 +150,22 @@ pub struct ArrayValue {
 }
 
 impl AnyValue {
-    /// The value as text, so a caller reads a marker without asking what
-    /// type the runtime put it in. A scalar is itself; an array is JSON,
-    /// each element by the same rule and an empty one `null`. `None` when
-    /// the value is empty or of a type that is not decoded. When a value
+    /// The value as text, for matching markers only. It is not a lookup
+    /// key across types: the string `1`, the integer `1` and the double
+    /// `1` all read `1`. A scalar is itself; an array is JSON, each
+    /// element by the same rule and an empty one `null`. `None` when the
+    /// value is empty or of a type that is not decoded. When a value
     /// carries more than one form, which no SDK sends, the first in OTLP's
-    /// order wins.
+    /// order wins: string, bool, int, double, array.
     pub fn text(&self) -> Option<String> {
         if let Some(text) = &self.string_value {
             return Some(text.clone());
         }
-        if let Some(int) = &self.int_value {
-            return Some(int.clone());
-        }
         if let Some(flag) = self.bool_value {
             return Some(flag.to_string());
+        }
+        if let Some(int) = &self.int_value {
+            return Some(int.clone());
         }
         if let Some(double) = self.double_value {
             return Some(double.to_string());
@@ -184,14 +186,14 @@ impl AnyValue {
         if let Some(text) = &self.string_value {
             return serde_json::Value::String(text.clone());
         }
+        if let Some(flag) = self.bool_value {
+            return serde_json::Value::Bool(flag);
+        }
         if let Some(int) = &self.int_value {
             return int
                 .parse::<i64>()
                 .map(|int| serde_json::Value::Number(int.into()))
                 .unwrap_or_else(|_| serde_json::Value::String(int.clone()));
-        }
-        if let Some(flag) = self.bool_value {
-            return serde_json::Value::Bool(flag);
         }
         if let Some(double) = self.double_value {
             return serde_json::Number::from_f64(double)
@@ -203,6 +205,30 @@ impl AnyValue {
             .map(|array| serde_json::Value::Array(array.values.iter().map(Self::json).collect()))
             .unwrap_or(serde_json::Value::Null)
     }
+}
+
+/// Reads a double as a number, or as the string proto3 JSON gives its
+/// special values, so an export carrying one is not refused.
+fn floating<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Floating {
+        Number(f64),
+        Text(String),
+    }
+    Option::<Floating>::deserialize(deserializer)?
+        .map(|value| {
+            Ok(match value {
+                Floating::Number(number) => number,
+                Floating::Text(text) => match text.as_str() {
+                    "NaN" => f64::NAN,
+                    "Infinity" => f64::INFINITY,
+                    "-Infinity" => f64::NEG_INFINITY,
+                    _ => return Err(serde::de::Error::custom("not a double")),
+                },
+            })
+        })
+        .transpose()
 }
 
 /// Reads a 64-bit integer in either form proto3 JSON allows, a decimal
