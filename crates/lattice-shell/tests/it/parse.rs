@@ -56,11 +56,6 @@ enum Shape {
 }
 
 impl Shape {
-    /// Whether the value holds anything at all.
-    fn is_empty(&self) -> bool {
-        matches!(self, Shape::Empty)
-    }
-
     /// The value as OTLP/JSON writes it.
     fn json(&self) -> serde_json::Value {
         use serde_json::json;
@@ -70,13 +65,58 @@ impl Shape {
             Shape::Int(int) => json!({"intValue": int.to_string()}),
             Shape::Flag(flag) => json!({"boolValue": flag}),
             Shape::Double(double) => json!({"doubleValue": double}),
-            Shape::List(items) => {
-                json!({"arrayValue": items.iter().map(Shape::json).collect::<Vec<_>>()})
-            }
+            Shape::List(items) => json!({
+                "arrayValue": {"values": items.iter().map(Shape::json).collect::<Vec<_>>()}
+            }),
+        }
+    }
+
+    /// The value as JSON, which is how an array writes each element.
+    fn element(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            Shape::Empty => serde_json::Value::Null,
+            Shape::Str(text) => json!(text),
+            Shape::Int(int) => json!(int),
+            Shape::Flag(flag) => json!(flag),
+            Shape::Double(double) => json!(double),
+            Shape::List(items) => json!(items.iter().map(Shape::element).collect::<Vec<_>>()),
+        }
+    }
+
+    /// The value after a trip through the wire. A double is written as its
+    /// shortest decimal and read back a step from the original, so the
+    /// expected text is taken from what the decoder actually receives.
+    fn as_sent(&self) -> Shape {
+        match self {
+            Shape::Empty => Shape::Empty,
+            Shape::Str(text) => Shape::Str(text.clone()),
+            Shape::Int(int) => Shape::Int(*int),
+            Shape::Flag(flag) => Shape::Flag(*flag),
+            Shape::Double(double) => Shape::Double(
+                serde_json::from_str::<f64>(&serde_json::to_string(double).expect("a double"))
+                    .expect("a double in JSON"),
+            ),
+            Shape::List(items) => Shape::List(items.iter().map(Shape::as_sent).collect()),
+        }
+    }
+
+    /// The exact text the decoder must give this value: `None` only for
+    /// an empty value.
+    fn text(&self) -> Option<String> {
+        match self {
+            Shape::Empty => None,
+            Shape::Str(text) => Some(text.clone()),
+            Shape::Int(int) => Some(int.to_string()),
+            Shape::Flag(flag) => Some(flag.to_string()),
+            Shape::Double(double) => Some(double.to_string()),
+            Shape::List(_) => Some(self.element().to_string()),
         }
     }
 }
 
+/// Values of every shape. An array is zero to four elements, each of any
+/// shape, so an array three deep is generated.
 fn shape() -> impl Strategy<Value = Shape> {
     prop_oneof![
         Just(Shape::Empty),
@@ -92,7 +132,7 @@ fn shape() -> impl Strategy<Value = Shape> {
 
 proptest! {
     #[test]
-    fn an_attribute_of_any_shape_is_text_unless_empty(shape in shape()) {
+    fn an_attribute_of_any_shape_reads_as_its_exact_text(shape in shape()) {
         let body = serde_json::json!({
             "resourceSpans": [{"scopeSpans": [{"spans": [{
                 "traceId": "0102030405060708090a0b0c0d0e0f10",
@@ -103,8 +143,8 @@ proptest! {
         let decoded = otel::decode(body.to_string().as_bytes()).unwrap();
         let value = &decoded.spans[0].attributes.as_ref().unwrap()[0].value;
         prop_assert_eq!(
-            value.as_ref().and_then(|value| value.text()).is_some(),
-            !shape.is_empty()
+            value.as_ref().and_then(|value| value.text()),
+            shape.as_sent().text()
         );
     }
 }

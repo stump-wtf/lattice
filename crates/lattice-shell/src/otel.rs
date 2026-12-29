@@ -136,7 +136,16 @@ pub struct AnyValue {
     pub double_value: Option<f64>,
     /// Array form, of values of any type.
     #[serde(default)]
-    pub array_value: Option<Vec<AnyValue>>,
+    pub array_value: Option<ArrayValue>,
+}
+
+/// An array value on the wire: OTLP/JSON nests the elements under
+/// `values`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArrayValue {
+    /// The elements.
+    #[serde(default)]
+    pub values: Vec<AnyValue>,
 }
 
 impl AnyValue {
@@ -159,7 +168,7 @@ impl AnyValue {
         if let Some(double) = self.double_value {
             return Some(double.to_string());
         }
-        let items = self.array_value.as_ref()?;
+        let items = &self.array_value.as_ref()?.values;
         Some(serde_json::Value::Array(items.iter().map(|item| item.json()).collect()).to_string())
     }
 
@@ -184,7 +193,7 @@ impl AnyValue {
         }
         self.array_value
             .as_ref()
-            .map(|items| serde_json::Value::Array(items.iter().map(Self::json).collect()))
+            .map(|array| serde_json::Value::Array(array.values.iter().map(Self::json).collect()))
             .unwrap_or(serde_json::Value::Null)
     }
 }

@@ -110,14 +110,14 @@ fn every_scalar_attribute_type_is_read_as_text() {
 #[test]
 fn an_array_attribute_is_read_as_json() {
     let got = attribute_text(serde_json::json!({
-        "arrayValue": [
+        "arrayValue": {"values": [
             {"stringValue": "gpt"},
             {"intValue": "7"},
             {"boolValue": false},
             {"doubleValue": 0.25},
-            {"arrayValue": [{"stringValue": "nested"}]},
+            {"arrayValue": {"values": [{"stringValue": "nested"}]}},
             {},
-        ]
+        ]}
     }));
     assert_eq!(
         got.as_deref(),
@@ -168,7 +168,7 @@ fn a_marker_that_is_not_a_string_is_not_an_outcome() {
         json!({"boolValue": true}),
         json!({"intValue": "2"}),
         json!({"doubleValue": 1.0}),
-        json!({"arrayValue": [{"stringValue": "success"}]}),
+        json!({"arrayValue": {"values": [{"stringValue": "success"}]}}),
     ] {
         let decoded = otel::decode(&export_with_attribute(
             "lattice.eval.task_outcome",
