@@ -247,6 +247,15 @@ fn order(body: Response, inputs: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
 
 /// The node a vector is written to: the one with `label` whose property
 /// `key` holds `value`.
+/// Whether `part` can go into a Cypher statement unquoted.
+fn is_identifier(part: &str) -> bool {
+    let mut chars = part.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeKey<'a> {
     /// The node label, as the schema spells it.
@@ -257,7 +266,7 @@ pub struct NodeKey<'a> {
     pub value: &'a str,
 }
 
-/// Embeds `texts`, and writes the vector as the property
+/// Embeds `text` and writes the vector as the property
 /// `VECTOR_PROPERTY` on the one node `node` names. The label and the key
 /// go into the statement, so each must be a plain identifier; the value and
 /// the vector are parameters. A failure returns before anything is written:
@@ -266,18 +275,19 @@ pub async fn embed_and_store(
     embedder: &Embedder,
     session: &mut Session,
     node: &NodeKey<'_>,
-    texts: &[String],
+    text: &str,
     now: Duration,
 ) -> Result<(), EmbedError> {
-    let vectors = embedder.embed(texts, now).await?;
-    let Some(vector) = vectors.first() else {
-        return Err(EmbedError::Body("no text was sent".to_string()));
-    };
     for part in [node.label, node.key] {
-        if part.is_empty() || !part.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        if !is_identifier(part) {
             return Err(EmbedError::Identifier(part.to_string()));
         }
     }
+    let vectors = embedder.embed(&[text.to_string()], now).await?;
+    let vector = vectors
+        .into_iter()
+        .next()
+        .ok_or_else(|| EmbedError::Body("no vector came back".to_string()))?;
     let statement = format!(
         "MATCH (n:{label} {{{key}: $value}}) WITH n \
          CALL db.create.setNodeVectorProperty(n, '{VECTOR_PROPERTY}', $vector) RETURN count(n)",
@@ -526,9 +536,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_vector_is_written_on_the_node_in_input_order()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (url, _seen) = listener(200).await;
+    async fn the_vector_is_written_on_the_matching_node() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (url, seen) = listener(200).await;
         let embedder = Embedder::from_config(&config(url, None)).unwrap();
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
@@ -546,10 +556,15 @@ mod tests {
                 key: "name",
                 value: "doc2",
             },
-            &["model a".to_string(), "harness b".to_string()],
+            "model a\nharness b",
             now(),
         )
         .await?;
+        assert_eq!(
+            seen.lock().await.first().unwrap().body["input"],
+            json!(["model a\nharness b"])
+        );
+
         let mut rows = session.run("MATCH (n:EmbedDoc {name: 'doc2'}) RETURN n.embedding", ())?;
         let mut found = 0;
         for row in rows.by_ref() {
@@ -599,7 +614,7 @@ mod tests {
                 key: "name",
                 value: "nobody",
             },
-            &["a".to_string()],
+            "a",
             now(),
         )
         .await
@@ -609,10 +624,20 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn identifiers_start_with_a_letter_or_underscore_and_stay_plain() {
+        for good in ["Run", "_run", "trace_id", "a1"] {
+            assert!(is_identifier(good), "{good}");
+        }
+        for bad in ["", "1run", "`Run`", "rún", "run-name", "run name", "Run`"] {
+            assert!(!is_identifier(bad), "{bad}");
+        }
+    }
+
     #[tokio::test]
-    async fn a_label_that_is_not_an_identifier_is_refused() -> Result<(), Box<dyn std::error::Error>>
-    {
-        let (url, _seen) = listener(200).await;
+    async fn a_bad_identifier_is_refused_before_any_call_goes_out()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (url, seen) = listener(200).await;
         let embedder = Embedder::from_config(&config(url, None)).unwrap();
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
@@ -620,16 +645,17 @@ mod tests {
             &embedder,
             &mut session,
             &NodeKey {
-                label: "Run) DETACH DELETE n //",
+                label: "`Run`",
                 key: "trace_id",
                 value: "x",
             },
-            &["a".to_string()],
+            "a",
             now(),
         )
         .await
         .unwrap_err();
         assert!(matches!(error, EmbedError::Identifier(_)), "{error:?}");
+        assert!(seen.lock().await.is_empty(), "no request went out");
         store.close()?;
         Ok(())
     }
