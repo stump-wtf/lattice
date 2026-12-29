@@ -180,13 +180,22 @@ impl Config {
                 source,
             },
         })?;
-        toml::from_str(&text).map_err(|source| Error::Config {
+        let mut config: Self = toml::from_str(&text).map_err(|source| Error::Config {
             source: ConfigError::Parse {
                 path: path.clone(),
                 message: parse_message(&text, &source),
             },
-        })
+        })?;
+        config.embedding.endpoint = non_empty(config.embedding.endpoint);
+        config.embedding.model = non_empty(config.embedding.model);
+        config.embedding.api_key = non_empty(config.embedding.api_key);
+        Ok(config)
     }
+}
+
+/// Reads an optional string from the file, treating one that is blank as unset.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
 }
 
 /// Describes a parse failure without the source line it points at, which may
@@ -319,6 +328,21 @@ mod tests {
         };
         let config = Config::resolve(None, env).unwrap();
         assert_eq!(config.embedding.endpoint, None);
+    }
+
+    #[test]
+    fn blank_strings_in_a_file_are_unset() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blank.toml");
+        let config_text = "[embedding]\nendpoint = \"\"\nmodel = \" \"\napi_key = \"\"\n";
+        std::fs::write(&path, config_text).unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.embedding.endpoint, None);
+        assert_eq!(config.embedding.model, None);
+        assert_eq!(config.embedding.api_key, None);
+        assert_eq!(config.embedding.timeout_seconds, 10);
     }
 
     #[test]
