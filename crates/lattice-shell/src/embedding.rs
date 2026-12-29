@@ -359,7 +359,7 @@ pub async fn embed_and_store(
     rows.summary();
     match matched.as_slice() {
         [count] if count == "1" => {}
-        [_] => return Err(EmbedError::NoNode(name)),
+        [count] if count == "0" => return Err(EmbedError::NoNode(name)),
         _ => return Err(EmbedError::AmbiguousNode(name)),
     }
     let statement = format!(

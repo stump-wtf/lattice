@@ -371,7 +371,11 @@ mod tests {
         std::fs::write(&path, "[embedding]\napi_keyy = \"sk-test-secret\"\n").unwrap();
         let error = Config::resolve(Some(&path), no_env).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
-        let text = error.to_string();
+        assert!(!error.to_string().contains("sk-test-secret"));
+        let Error::Config { source } = &error else {
+            panic!("not a config error: {error:?}");
+        };
+        let text = source.to_string();
         assert!(!text.contains("sk-test-secret"), "{text}");
         assert!(text.contains("api_keyy"), "{text}");
         assert!(text.contains("line 2"), "{text}");
