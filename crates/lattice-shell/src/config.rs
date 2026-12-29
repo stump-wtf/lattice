@@ -13,6 +13,8 @@
 //! @joestump-agent 12/28/2026 - A type error no longer quotes the value it
 //!   refused: a key under the wrong setting, or one of digits without its
 //!   quotes, was printed in the parse error.
+//! @joestump 12/29/2026 - Added `otel.message_content`, whose keep or strip
+//!   policy controls message attributes and defaults to keep.
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,42 @@ pub struct Config {
     pub eval: Eval,
     /// The embedding provider behind LiteLLM.
     pub embedding: Embedding,
+    /// OTLP ingestion settings.
+    pub otel: Otel,
+}
+
+/// OTLP ingestion settings.
+// Governing: ADR-0001, REQ-002
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Otel {
+    /// Whether message-content attributes are kept or stripped.
+    pub message_content: MessageContent,
+}
+
+/// The policy for message-content attributes. Secrets have their own
+/// unconditional rule and are stripped under both values.
+// Governing: ADR-0001, REQ-001, REQ-002
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MessageContent {
+    /// Keep message content and serialize it as JSON on its span.
+    #[default]
+    Keep,
+    /// Empty message-content attribute values before projection.
+    Strip,
+}
+
+impl std::str::FromStr for MessageContent {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "keep" => Ok(Self::Keep),
+            "strip" => Ok(Self::Strip),
+            _ => Err("expected keep or strip"),
+        }
+    }
 }
 
 /// The embedding provider. Off until an endpoint is set.
@@ -106,6 +144,7 @@ impl Default for Config {
             db: Db::default(),
             eval: Eval::default(),
             embedding: Embedding::default(),
+            otel: Otel::default(),
         }
     }
 }
@@ -172,6 +211,9 @@ impl Config {
         }
         if let Some(value) = pick(&env, "EMBEDDING__TIMEOUT_SECONDS")? {
             config.embedding.timeout_seconds = value;
+        }
+        if let Some(value) = pick(&env, "OTEL__MESSAGE_CONTENT")? {
+            config.otel.message_content = value;
         }
         Ok(config)
     }
@@ -338,6 +380,49 @@ mod tests {
         };
         assert!(!format!("{config:?}").contains("sk-test"));
         assert!(!toml::to_string(&config).unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn message_content_defaults_to_keep_and_accepts_both_values() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config.otel.message_content, MessageContent::Keep);
+        for (value, want) in [
+            ("keep", MessageContent::Keep),
+            ("strip", MessageContent::Strip),
+        ] {
+            let env = |name: &str| {
+                if name == "LATTICE_OTEL__MESSAGE_CONTENT" {
+                    Some(value.to_string())
+                } else {
+                    None
+                }
+            };
+            let config = Config::resolve(None, env).unwrap();
+            assert_eq!(config.otel.message_content, want, "{value}");
+        }
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-policy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("policy.toml");
+        std::fs::write(&path, "[otel]\nmessage_content = \"strip\"\n").unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.otel.message_content, MessageContent::Strip);
+    }
+
+    #[test]
+    fn an_unknown_message_content_value_fails_without_echoing_it() {
+        let env = |name: &str| {
+            if name == "LATTICE_OTEL__MESSAGE_CONTENT" {
+                Some("secret-bananas".to_string())
+            } else {
+                None
+            }
+        };
+        let error = Config::resolve(None, env).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(matches!(error, Error::Config { .. }));
+        assert!(!text.contains("secret-bananas"), "{text}");
+        assert!(text.contains("expected keep or strip"), "{text}");
     }
 
     #[test]
