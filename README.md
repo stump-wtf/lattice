@@ -114,11 +114,39 @@ Layered, each layer overriding the one before:
    A file you name explicitly must exist.
 3. Environment variables: `LATTICE_LISTEN`,
    `LATTICE_DB__PATH`, `LATTICE_EVAL__OUTCOME_ATTRIBUTE`,
-   `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`.
+   `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`,
+   `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
+   `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
-resolved configuration with `lattice check-config`.
+resolved configuration with `lattice check-config`; it prints the
+embedding key as `"***"`, never as itself.
+
+### Embeddings
+
+@joestump 12/28/2026 - Added with issue #6.
+
+Vectors come from any OpenAI-shaped `/embeddings` route. LiteLLM is the
+one to point at, because it already fronts the model providers.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `embedding.endpoint` | unset | Base URL, e.g. `http://litellm:4000/v1`. Unset means off |
+| `embedding.model` | unset | Model name the endpoint serves; unset means off |
+| `embedding.api_key` | unset | Sent as `Authorization: Bearer <key>`; sent only when set |
+| `embedding.timeout_seconds` | `10` | Bound on one request |
+
+With no endpoint nothing embeds and startup is unchanged. When the
+endpoint fails three times in a row the breaker opens for 30 seconds and
+calls fail fast without reaching it, so a model that is down never hangs
+ingest: the run is stored without a vector.
+
+```toml
+[embedding]
+endpoint = "http://litellm:4000/v1"
+model = "text-embedding-3-small"
+```
 
 ## Verification
 

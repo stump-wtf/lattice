@@ -7,6 +7,7 @@
 //!   a body limit, a JSON error envelope, a catch-panic layer and a signal
 //!   driven shutdown, per the rust-patterns skill.
 pub mod config;
+pub mod embedding;
 pub mod engram;
 pub mod error;
 pub mod eval;

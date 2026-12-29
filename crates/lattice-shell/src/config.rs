@@ -8,6 +8,8 @@
 //! with it.
 //!
 //! @joestump-agent 12/26/2026 - Added with the scaffold.
+//! @joestump 12/28/2026 - Added the `embedding` section (issue #6). Its API
+//!   key is a secret: it is redacted wherever the configuration is printed.
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +27,52 @@ pub struct Config {
     pub db: Db,
     /// Judge and experiment settings.
     pub eval: Eval,
+    /// The embedding provider behind LiteLLM.
+    pub embedding: Embedding,
+}
+
+/// The embedding provider. Off until an endpoint is set.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Embedding {
+    /// Base URL of an OpenAI-shaped embeddings API, LiteLLM's for example
+    /// (`http://litellm:4000/v1`). Unset means nothing embeds.
+    pub endpoint: Option<String>,
+    /// The model name the endpoint serves.
+    pub model: Option<String>,
+    /// The bearer token for the endpoint. Never printed.
+    #[serde(serialize_with = "redact")]
+    pub api_key: Option<String>,
+    /// How long one request may take.
+    pub timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for Embedding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Embedding")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl Default for Embedding {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            model: None,
+            api_key: None,
+            timeout_seconds: 10,
+        }
+    }
+}
+
+/// Writes the key's presence, never the key: `check-config` prints the
+/// resolved configuration.
+fn redact<S: serde::Serializer>(key: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    key.as_ref().map(|_| "***").serialize(serializer)
 }
 
 /// Engram connection settings.
@@ -54,6 +102,7 @@ impl Default for Config {
             listen: "127.0.0.1:4318".to_string(),
             db: Db::default(),
             eval: Eval::default(),
+            embedding: Embedding::default(),
         }
     }
 }
@@ -108,6 +157,18 @@ impl Config {
         }
         if let Some(value) = pick(&env, "EVAL__AGENT_ATTRIBUTE")? {
             config.eval.agent_attribute = value;
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__ENDPOINT")? {
+            config.embedding.endpoint = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__MODEL")? {
+            config.embedding.model = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__API_KEY")? {
+            config.embedding.api_key = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__TIMEOUT_SECONDS")? {
+            config.embedding.timeout_seconds = value;
         }
         Ok(config)
     }
@@ -195,6 +256,56 @@ mod tests {
         let config = Config::resolve(None, env).unwrap();
         assert_eq!(config.listen, "127.0.0.1:9");
         assert_eq!(config.db.path, Some(PathBuf::from("/tmp/x")));
+    }
+
+    #[test]
+    fn the_embedding_section_is_off_by_default() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config.embedding, Embedding::default());
+        assert_eq!(config.embedding.endpoint, None);
+        assert_eq!(config.embedding.timeout_seconds, 10);
+    }
+
+    #[test]
+    fn the_embedding_variables_and_file_set_their_keys() {
+        let env = |name: &str| match name {
+            "LATTICE_EMBEDDING__ENDPOINT" => Some("http://litellm:4000/v1".to_string()),
+            "LATTICE_EMBEDDING__MODEL" => Some("embed-model".to_string()),
+            "LATTICE_EMBEDDING__API_KEY" => Some("sk-test".to_string()),
+            "LATTICE_EMBEDDING__TIMEOUT_SECONDS" => Some("3".to_string()),
+            _ => None,
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(
+            config.embedding.endpoint.as_deref(),
+            Some("http://litellm:4000/v1")
+        );
+        assert_eq!(config.embedding.model.as_deref(), Some("embed-model"));
+        assert_eq!(config.embedding.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(config.embedding.timeout_seconds, 3);
+    }
+
+    #[test]
+    fn the_embedding_key_is_never_printed() {
+        let config = Embedding {
+            api_key: Some("sk-test".to_string()),
+            ..Embedding::default()
+        };
+        assert!(!format!("{config:?}").contains("sk-test"));
+        assert!(!toml::to_string(&config).unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn an_empty_embedding_endpoint_is_unset() {
+        let env = |name: &str| {
+            if name == "LATTICE_EMBEDDING__ENDPOINT" {
+                Some(String::new())
+            } else {
+                None
+            }
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(config.embedding.endpoint, None);
     }
 
     #[test]
