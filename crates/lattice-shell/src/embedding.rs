@@ -15,6 +15,12 @@
 //!
 //! @joestump 12/28/2026 - Added with issue #6: the provider behind LiteLLM,
 //!   a timeout and a breaker, so an endpoint that is down never hangs ingest.
+//!
+//! @joestump 12/29/2026 - Issue #13: only failures that speak of the endpoint's
+//!   health (timeout, connection error, 5xx, 429) count toward the breaker; a
+//!   4xx other than 429 and an unparseable body are the request's problem and
+//!   leave the count alone. After the window exactly one trial call is admitted
+//!   and concurrent callers get the breaker-open error until it completes.
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -25,7 +31,9 @@ use crate::config::Embedding;
 
 /// Failures in a row that open the breaker.
 pub const BREAKER_THRESHOLD: u32 = 3;
-/// How long the breaker stays open before it lets one call through.
+/// How long the breaker stays open before it lets one call through: after the
+/// window exactly one trial call is admitted, and concurrent callers get the
+/// breaker-open error until that trial completes.
 pub const BREAKER_WINDOW: Duration = Duration::from_secs(30);
 /// The vector property `embed_and_store` writes.
 pub const VECTOR_PROPERTY: &str = "embedding";
@@ -43,9 +51,19 @@ pub enum EmbedError {
     /// The endpoint accepted the request and never answered.
     #[error("the embedding endpoint did not answer within the configured timeout")]
     Timeout,
-    /// The endpoint answered with a status that is not success.
+    /// The endpoint answered with a status that says something about its
+    /// health: a 5xx, or a 429 asking the caller to back off. These count
+    /// toward the breaker.
     #[error("the embedding endpoint answered {status}")]
     Status {
+        /// The HTTP status code.
+        status: u16,
+    },
+    /// The endpoint answered with a 4xx other than 429: the request itself is
+    /// wrong, a bad key or an unknown model, and the endpoint answered. These
+    /// do not count toward the breaker.
+    #[error("the embedding endpoint rejected the request with {status}")]
+    Rejected {
         /// The HTTP status code.
         status: u16,
     },
@@ -90,42 +108,80 @@ impl From<engram::Error> for EmbedError {
 
 /// Counts failures in a row and remembers when the breaker opened. Time is
 /// passed in as a `Duration` from any fixed epoch, so a test moves the clock
-/// instead of sleeping.
+/// instead of sleeping. Once open, the first caller after the window takes a
+/// trial call (`trial_in_flight`); concurrent callers wait until it completes.
 #[derive(Debug, Default)]
 pub struct Breaker {
     failures: u32,
     opened_at: Option<Duration>,
+    trial_in_flight: bool,
 }
 
 impl Breaker {
-    /// Whether a call may go out at `now`. A call that opens the breaker
-    /// on its own failure has already gone out, so the check comes first.
-    pub fn check(&self, now: Duration) -> Result<(), EmbedError> {
+    /// Whether the breaker is closed at `now`, or open long enough for a trial.
+    fn closed_at(&self, now: Duration) -> bool {
         match self.opened_at {
-            Some(opened) if now.saturating_sub(opened) < BREAKER_WINDOW => {
-                Err(EmbedError::BreakerOpen)
-            }
-            _ => Ok(()),
+            Some(opened) => now.saturating_sub(opened) >= BREAKER_WINDOW,
+            None => true,
         }
+    }
+
+    /// Whether a call may go out at `now`. While the breaker is closed every
+    /// call goes out. Once open, the first caller after the window takes the
+    /// trial and concurrent callers get the breaker-open error; the trial is
+    /// freed when its call completes, whatever the answer was. A call that
+    /// opens the breaker on its own failure has already gone out, so the
+    /// check comes first.
+    pub fn check(&mut self, now: Duration) -> Result<(), EmbedError> {
+        if !self.closed_at(now) {
+            return Err(EmbedError::BreakerOpen);
+        }
+        if self.opened_at.is_some() {
+            if self.trial_in_flight {
+                return Err(EmbedError::BreakerOpen);
+            }
+            self.trial_in_flight = true;
+        }
+        Ok(())
     }
 
     /// A call answered.
     pub fn record_success(&mut self) {
         self.failures = 0;
         self.opened_at = None;
+        self.trial_in_flight = false;
     }
 
     /// A call failed. The third in a row opens the breaker at `now`.
     pub fn record_failure(&mut self, now: Duration) {
         self.failures = self.failures.saturating_add(1);
+        self.trial_in_flight = false;
         if self.failures >= BREAKER_THRESHOLD {
             self.opened_at = Some(now);
         }
     }
 
+    /// A call whose answer says nothing about the endpoint's health
+    /// completed: the failure count is untouched, but the trial slot is free
+    /// for the next caller.
+    pub fn record_request_error(&mut self) {
+        self.trial_in_flight = false;
+    }
+
     /// The failures counted in a row.
     pub fn failures(&self) -> u32 {
         self.failures
+    }
+}
+
+/// Whether the error speaks of the endpoint's health: a timeout, a connection
+/// error, a 5xx, or a 429. A 4xx other than 429 and an unparseable body say
+/// something about the request, not the endpoint, and leave the count alone.
+fn counts_toward_breaker(error: &EmbedError) -> bool {
+    match error {
+        EmbedError::Transport(_) | EmbedError::Timeout => true,
+        EmbedError::Status { status } => *status == 429 || *status >= 500,
+        _ => false,
     }
 }
 
@@ -215,9 +271,14 @@ impl Embedder {
                 Ok(body) => order(body, texts.len()),
                 Err(error) => Err(EmbedError::Body(error.without_url().to_string())),
             },
-            Ok(answer) => Err(EmbedError::Status {
-                status: answer.status().as_u16(),
-            }),
+            Ok(answer) => match answer.status().as_u16() {
+                status if (400..500).contains(&status) && status != 429 => {
+                    Err(EmbedError::Rejected { status })
+                }
+                _ => Err(EmbedError::Status {
+                    status: answer.status().as_u16(),
+                }),
+            },
             Err(error) => Err(error.into()),
         };
         let mut breaker = self
@@ -226,7 +287,8 @@ impl Embedder {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         match &outcome {
             Ok(_) => breaker.record_success(),
-            Err(_) => breaker.record_failure(now),
+            Err(error) if counts_toward_breaker(error) => breaker.record_failure(now),
+            Err(_) => breaker.record_request_error(),
         }
         outcome
     }
@@ -239,13 +301,12 @@ impl Embedder {
             .failures()
     }
 
-    /// Whether a call may go out at `now`.
+    /// Whether a call may go out at `now`, without taking the trial slot.
     pub fn accepts_at(&self, now: Duration) -> bool {
         self.breaker
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .check(now)
-            .is_ok()
+            .closed_at(now)
     }
 }
 
@@ -395,7 +456,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicU16, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex as AsyncMutex;
@@ -411,11 +472,22 @@ mod tests {
     /// A local endpoint. Each input gets the vector `[its index, 0, 0]`,
     /// listed in the reverse of input order. `status` is what it answers.
     async fn listener(status: u16) -> (String, Arc<AsyncMutex<Vec<Seen>>>) {
-        listener_with(Arc::new(AtomicU16::new(status))).await
+        listener_with(
+            Arc::new(AtomicU16::new(status)),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
     }
 
-    /// Answers each request with the status the shared cell holds then.
-    async fn listener_with(status: Arc<AtomicU16>) -> (String, Arc<AsyncMutex<Vec<Seen>>>) {
+    /// Answers each request with the status the shared cell holds then. When
+    /// `garble` is set the body does not parse; `hold_ms` delays every answer
+    /// so a test can watch callers meet while one call is in flight.
+    async fn listener_with(
+        status: Arc<AtomicU16>,
+        garble: Arc<AtomicBool>,
+        hold_ms: Arc<AtomicU64>,
+    ) -> (String, Arc<AsyncMutex<Vec<Seen>>>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", server.local_addr().unwrap());
         let seen = Arc::new(AsyncMutex::new(Vec::new()));
@@ -424,6 +496,8 @@ mod tests {
             while let Ok((mut stream, _)) = server.accept().await {
                 let log = Arc::clone(&log);
                 let status = Arc::clone(&status);
+                let garble = Arc::clone(&garble);
+                let hold_ms = Arc::clone(&hold_ms);
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let mut buffer = [0u8; 4096];
@@ -472,11 +546,19 @@ mod tests {
                         authorization,
                         body,
                     });
+                    let hold = hold_ms.load(Ordering::SeqCst);
+                    if hold > 0 {
+                        tokio::time::sleep(Duration::from_millis(hold)).await;
+                    }
                     let data: Vec<serde_json::Value> = (0..inputs)
                         .rev()
                         .map(|index| json!({"index": index, "embedding": [index as f32, 0.0, 0.0]}))
                         .collect();
-                    let text = json!({"data": data}).to_string();
+                    let text = if garble.load(Ordering::SeqCst) {
+                        "not json at all".to_string()
+                    } else {
+                        json!({"data": data}).to_string()
+                    };
                     let status = status.load(Ordering::SeqCst);
                     let reason = if status == 200 { "OK" } else { "Down" };
                     let answer = format!(
@@ -628,7 +710,12 @@ mod tests {
     #[tokio::test]
     async fn the_breaker_closes_after_its_window() -> Result<(), Box<dyn std::error::Error>> {
         let status = Arc::new(AtomicU16::new(500));
-        let (url, seen) = listener_with(Arc::clone(&status)).await;
+        let (url, seen) = listener_with(
+            Arc::clone(&status),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
         let embedder = an_embedder(&config(url, None));
         let text = ["a".to_string()];
         for _ in 0..2 {
@@ -661,6 +748,253 @@ mod tests {
         let error = embedder.embed(&["a".to_string()], now()).await.unwrap_err();
         assert!(matches!(error, EmbedError::Transport(_)), "{error:?}");
         assert_eq!(embedder.failures(), 1);
+    }
+
+    #[test]
+    fn the_breaker_admits_exactly_one_trial_after_its_window() {
+        let mut breaker = Breaker::default();
+        let opened = Duration::from_secs(100);
+        for _ in 0..BREAKER_THRESHOLD {
+            breaker.record_failure(opened);
+        }
+        assert!(matches!(
+            breaker.check(opened),
+            Err(EmbedError::BreakerOpen)
+        ));
+        let after = opened + BREAKER_WINDOW;
+        assert!(
+            breaker.check(after).is_ok(),
+            "the first caller takes the trial"
+        );
+        assert!(
+            matches!(breaker.check(after), Err(EmbedError::BreakerOpen)),
+            "the rest wait for it"
+        );
+        breaker.record_failure(after);
+        assert!(
+            matches!(breaker.check(after), Err(EmbedError::BreakerOpen)),
+            "the failed trial re-opened it"
+        );
+        let after_again = after + BREAKER_WINDOW;
+        assert!(breaker.check(after_again).is_ok());
+        assert!(matches!(
+            breaker.check(after_again),
+            Err(EmbedError::BreakerOpen)
+        ));
+    }
+
+    #[test]
+    fn a_request_error_frees_the_trial_slot_without_touching_the_count() {
+        let mut breaker = Breaker::default();
+        let opened = Duration::from_secs(100);
+        for _ in 0..BREAKER_THRESHOLD {
+            breaker.record_failure(opened);
+        }
+        let after = opened + BREAKER_WINDOW;
+        assert!(breaker.check(after).is_ok());
+        breaker.record_request_error();
+        assert!(
+            breaker.check(after).is_ok(),
+            "the slot is free for the next caller"
+        );
+        assert_eq!(breaker.failures(), BREAKER_THRESHOLD);
+    }
+
+    #[tokio::test]
+    async fn three_unauthorized_answers_do_not_open_the_breaker()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (url, seen) = listener(401).await;
+        let embedder = an_embedder(&config(url, Some("secret-token")));
+        let text = ["a".to_string()];
+        for _ in 0..BREAKER_THRESHOLD {
+            let error = embedder.embed(&text, now()).await.unwrap_err();
+            assert!(
+                matches!(error, EmbedError::Rejected { status: 401 }),
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            embedder.failures(),
+            0,
+            "a wrong key says nothing about the endpoint"
+        );
+        assert!(embedder.accepts_at(now()));
+        let _ = embedder.embed(&text, now()).await.unwrap_err();
+        assert_eq!(
+            seen.lock().await.len(),
+            BREAKER_THRESHOLD as usize + 1,
+            "the next call still goes out"
+        );
+        assert_eq!(embedder.failures(), 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bad_request_and_an_unparseable_body_leave_the_count_alone()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let status = Arc::new(AtomicU16::new(500));
+        let garble = Arc::new(AtomicBool::new(false));
+        let (url, seen) = listener_with(
+            Arc::clone(&status),
+            Arc::clone(&garble),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
+        let embedder = an_embedder(&config(url, None));
+        let text = ["a".to_string()];
+        // One real endpoint failure, so the count is not zero to begin with.
+        let error = embedder.embed(&text, now()).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Status { status: 500 }),
+            "{error:?}"
+        );
+        assert_eq!(embedder.failures(), 1);
+        // A 400: the request is wrong, the endpoint answered.
+        status.store(400, Ordering::SeqCst);
+        let error = embedder.embed(&text, now()).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Rejected { status: 400 }),
+            "{error:?}"
+        );
+        assert_eq!(embedder.failures(), 1, "a 400 leaves the count alone");
+        // A body that does not parse: also not the endpoint's health.
+        status.store(200, Ordering::SeqCst);
+        garble.store(true, Ordering::SeqCst);
+        let error = embedder.embed(&text, now()).await.unwrap_err();
+        assert!(matches!(error, EmbedError::Body(_)), "{error:?}");
+        assert_eq!(
+            embedder.failures(),
+            1,
+            "an unparseable body leaves the count alone"
+        );
+        // The next real failure still counts.
+        garble.store(false, Ordering::SeqCst);
+        status.store(500, Ordering::SeqCst);
+        let error = embedder.embed(&text, now()).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Status { status: 500 }),
+            "{error:?}"
+        );
+        assert_eq!(embedder.failures(), 2);
+        assert_eq!(seen.lock().await.len(), 4);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_429_counts_toward_the_breaker() -> Result<(), Box<dyn std::error::Error>> {
+        let (url, seen) = listener(429).await;
+        let embedder = an_embedder(&config(url, None));
+        let text = ["a".to_string()];
+        for _ in 0..BREAKER_THRESHOLD {
+            let error = embedder.embed(&text, now()).await.unwrap_err();
+            assert!(
+                matches!(error, EmbedError::Status { status: 429 }),
+                "{error:?}"
+            );
+        }
+        let error = embedder.embed(&text, now()).await.unwrap_err();
+        assert!(matches!(error, EmbedError::BreakerOpen), "{error:?}");
+        assert_eq!(seen.lock().await.len(), BREAKER_THRESHOLD as usize);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_request_error_during_a_trial_frees_the_slot_for_the_next_caller()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let status = Arc::new(AtomicU16::new(500));
+        let (url, seen) = listener_with(
+            Arc::clone(&status),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
+        let embedder = an_embedder(&config(url, None));
+        let text = ["a".to_string()];
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = embedder.embed(&text, now()).await;
+        }
+        status.store(401, Ordering::SeqCst);
+        let later = now() + BREAKER_WINDOW;
+        // The trial comes back a 401: a request error, counted nowhere.
+        let error = embedder.embed(&text, later).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Rejected { status: 401 }),
+            "{error:?}"
+        );
+        assert_eq!(embedder.failures(), BREAKER_THRESHOLD);
+        // The trial slot is free again, so the next caller goes out too.
+        let error = embedder.embed(&text, later).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Rejected { status: 401 }),
+            "{error:?}"
+        );
+        assert_eq!(seen.lock().await.len(), BREAKER_THRESHOLD as usize + 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn one_trial_call_is_admitted_after_the_window_while_the_rest_wait()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let status = Arc::new(AtomicU16::new(500));
+        let garble = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicU64::new(0));
+        let (url, seen) =
+            listener_with(Arc::clone(&status), Arc::clone(&garble), Arc::clone(&hold)).await;
+        let embedder = Arc::new(an_embedder(&config(url, None)));
+        let text = ["a".to_string()];
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = embedder.embed(&text, now()).await;
+        }
+        assert_eq!(seen.lock().await.len(), BREAKER_THRESHOLD as usize);
+        assert!(!embedder.accepts_at(now()));
+
+        // The window passes. Five callers arrive while the endpoint is slow,
+        // so the trial is still in flight when they check.
+        hold.store(500, Ordering::SeqCst);
+        let later = now() + BREAKER_WINDOW;
+        let mut tasks = Vec::new();
+        for _ in 0..5 {
+            let embedder = Arc::clone(&embedder);
+            let text = text.clone();
+            tasks.push(tokio::spawn(
+                async move { embedder.embed(&text, later).await },
+            ));
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            seen.lock().await.len(),
+            BREAKER_THRESHOLD as usize + 1,
+            "exactly one trial call went out"
+        );
+
+        let mut refused = 0;
+        let mut failed = 0;
+        for task in tasks {
+            match task.await? {
+                Ok(_) => panic!("the endpoint answered 500, not success"),
+                Err(EmbedError::BreakerOpen) => refused += 1,
+                Err(EmbedError::Status { status: 500 }) => failed += 1,
+                Err(other) => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!(failed, 1, "exactly one trial call reached the endpoint");
+        assert_eq!(refused, 4, "the other four got the breaker-open error");
+        assert_eq!(embedder.failures(), BREAKER_THRESHOLD + 1);
+        assert!(
+            !embedder.accepts_at(later),
+            "the failed trial re-opened the breaker"
+        );
+
+        // After a fresh window a single caller is admitted again.
+        let after = later + BREAKER_WINDOW;
+        assert!(embedder.accepts_at(after));
+        let error = embedder.embed(&text, after).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Status { status: 500 }),
+            "{error:?}"
+        );
+        assert_eq!(seen.lock().await.len(), BREAKER_THRESHOLD as usize + 2);
+        Ok(())
     }
 
     #[tokio::test]
