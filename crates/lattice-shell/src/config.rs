@@ -10,6 +10,9 @@
 //! @joestump-agent 12/26/2026 - Added with the scaffold.
 //! @joestump 12/28/2026 - Added the `embedding` section (issue #6). Its API
 //!   key is a secret: it is redacted wherever the configuration is printed.
+//! @joestump-agent 12/28/2026 - A type error no longer quotes the value it
+//!   refused: a key under the wrong setting, or one of digits without its
+//!   quotes, was printed in the parse error.
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -201,14 +204,34 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// Describes a parse failure without the source line it points at, which may
 /// hold a secret such as `embedding.api_key`.
 fn parse_message(text: &str, error: &toml::de::Error) -> String {
+    let message = without_value(error.message());
     match error.span() {
         Some(span) => {
             let before = text.get(..span.start).unwrap_or("");
             let line = before.matches('\n').count().saturating_add(1);
-            format!("{} (line {line})", error.message())
+            format!("{message} (line {line})")
         }
-        None => error.message().to_string(),
+        None => message,
     }
+}
+
+/// Drops the value serde quotes when a setting has the wrong type, keeping
+/// its kind: `invalid type: string "sk-...", expected u64` names what was
+/// refused, and that may be a key put under the wrong setting or written
+/// without its quotes. Every other message passes through unchanged.
+fn without_value(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        let Some(rest) = message.strip_prefix(prefix) else {
+            continue;
+        };
+        // The last one: the refused value may hold the same words.
+        let Some((refused, expected)) = rest.rsplit_once(", expected ") else {
+            continue;
+        };
+        let kind = refused.split(['"', '`']).next().unwrap_or("").trim_end();
+        return format!("{prefix}{kind}, expected {expected}");
+    }
+    message.to_string()
 }
 
 /// Reads one environment variable under the prefix, treating an empty value
@@ -379,6 +402,60 @@ mod tests {
         assert!(!text.contains("sk-test-secret"), "{text}");
         assert!(text.contains("api_keyy"), "{text}");
         assert!(text.contains("line 2"), "{text}");
+    }
+
+    #[test]
+    fn a_type_error_names_the_kind_and_not_the_value() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-type-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            // A key pasted under the wrong setting.
+            (
+                "wrong.toml",
+                "[embedding]\ntimeout_seconds = \"sk-test-secret\"\n",
+            ),
+            // A key of digits written without its quotes.
+            ("digits.toml", "[embedding]\napi_key = 73190428865\n"),
+            // A value that holds the words the message is split on.
+            (
+                "words.toml",
+                "[embedding]\ntimeout_seconds = \"sk-a, expected sk-test-secret\"\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let error = Config::resolve(Some(&path), no_env).unwrap_err();
+            let Error::Config { source } = &error else {
+                panic!("{name}: not a config error: {error:?}");
+            };
+            // What an operator reads, and what a log line holds.
+            let error = format!("{error}: {source} {error:?}");
+            assert!(!error.contains("sk-"), "{name}: {error}");
+            assert!(!error.contains("73190428865"), "{name}: {error}");
+            assert!(error.contains("invalid type: "), "{name}: {error}");
+            assert!(error.contains(", expected "), "{name}: {error}");
+            assert!(error.contains("line 2"), "{name}: {error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_with_no_value_passes_through() {
+        for message in [
+            "unknown field `api_keyy`, expected one of `endpoint`, `model`",
+            "invalid type: map, expected a string",
+            "string values must be quoted, expected literal string",
+        ] {
+            assert_eq!(without_value(message), message);
+        }
+        assert_eq!(
+            without_value("invalid type: string \"a\", expected u64"),
+            "invalid type: string, expected u64"
+        );
+        assert_eq!(
+            without_value("invalid value: integer `-1`, expected u64"),
+            "invalid value: integer, expected u64"
+        );
     }
 
     #[test]
