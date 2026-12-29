@@ -204,7 +204,7 @@ fn parse_message(text: &str, error: &toml::de::Error) -> String {
     match error.span() {
         Some(span) => {
             let before = text.get(..span.start).unwrap_or("");
-            let line = before.matches('\n').count() + 1;
+            let line = before.matches('\n').count().saturating_add(1);
             format!("{} (line {line})", error.message())
         }
         None => error.message().to_string(),

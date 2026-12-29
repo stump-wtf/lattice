@@ -40,6 +40,9 @@ pub enum EmbedError {
     /// The request could not be made or answered within the timeout.
     #[error("the embedding endpoint could not be reached: {0}")]
     Transport(String),
+    /// The endpoint accepted the request and never answered.
+    #[error("the embedding endpoint did not answer within the configured timeout")]
+    Timeout,
     /// The endpoint answered with a status that is not success.
     #[error("the embedding endpoint answered {status}")]
     Status {
@@ -58,6 +61,8 @@ pub enum EmbedError {
     #[error("no node matched {0}")]
     NoNode(String),
     /// The graph refused the write.
+    #[error("the embedding configuration is not usable: {0}")]
+    Config(String),
     #[error("the graph refused the vector: {0}")]
     Graph(String),
     /// More than one node carries the key, so none of them was written to.
@@ -67,7 +72,11 @@ pub enum EmbedError {
 
 impl From<reqwest::Error> for EmbedError {
     fn from(error: reqwest::Error) -> Self {
-        Self::Transport(error.without_url().to_string())
+        if error.is_timeout() {
+            Self::Timeout
+        } else {
+            Self::Transport(error.without_url().to_string())
+        }
     }
 }
 
@@ -149,18 +158,35 @@ struct Datum {
 impl Embedder {
     /// The embedder the configuration asks for, or `None` when the feature
     /// is off: no endpoint is set, so nothing embeds and startup goes on.
-    pub fn from_config(config: &Embedding) -> Option<Self> {
-        let endpoint = config.endpoint.as_deref()?.trim_end_matches('/');
-        let model = config.model.as_deref()?;
+    pub fn from_config(config: &Embedding) -> Result<Option<Self>, EmbedError> {
+        let Some(endpoint) = config.endpoint.as_deref() else {
+            return Ok(None);
+        };
+        let Some(model) = config.model.as_deref() else {
+            tracing::warn!(
+                endpoint = endpoint,
+                "the embedding endpoint is set without a model, nothing embeds"
+            );
+            return Ok(None);
+        };
+        if config.timeout_seconds == 0 {
+            return Err(EmbedError::Config(
+                "timeout_seconds must be above zero".to_string(),
+            ));
+        }
+        let endpoint = endpoint.trim_end_matches('/');
         let timeout = Duration::from_secs(config.timeout_seconds);
-        let http = reqwest::Client::builder().timeout(timeout).build().ok()?;
-        Some(Self {
+        let http = reqwest::Client::builder()
+            .timeout(timeout)
+            .build()
+            .map_err(|error| EmbedError::Config(error.without_url().to_string()))?;
+        Ok(Some(Self {
             http,
             url: format!("{endpoint}/embeddings"),
             model: model.to_string(),
             api_key: config.api_key.clone(),
             breaker: Mutex::new(Breaker::default()),
-        })
+        }))
     }
 
     /// Embeds `texts` in one request and returns one vector per text, in
@@ -367,6 +393,7 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicU16, Ordering};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::Mutex as AsyncMutex;
@@ -382,6 +409,11 @@ mod tests {
     /// A local endpoint. Each input gets the vector `[its index, 0, 0]`,
     /// listed in the reverse of input order. `status` is what it answers.
     async fn listener(status: u16) -> (String, Arc<AsyncMutex<Vec<Seen>>>) {
+        listener_with(Arc::new(AtomicU16::new(status))).await
+    }
+
+    /// Answers each request with the status the shared cell holds then.
+    async fn listener_with(status: Arc<AtomicU16>) -> (String, Arc<AsyncMutex<Vec<Seen>>>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1", server.local_addr().unwrap());
         let seen = Arc::new(AsyncMutex::new(Vec::new()));
@@ -389,6 +421,7 @@ mod tests {
         tokio::spawn(async move {
             while let Ok((mut stream, _)) = server.accept().await {
                 let log = Arc::clone(&log);
+                let status = Arc::clone(&status);
                 tokio::spawn(async move {
                     let mut bytes = Vec::new();
                     let mut buffer = [0u8; 4096];
@@ -442,6 +475,7 @@ mod tests {
                         .map(|index| json!({"index": index, "embedding": [index as f32, 0.0, 0.0]}))
                         .collect();
                     let text = json!({"data": data}).to_string();
+                    let status = status.load(Ordering::SeqCst);
                     let reason = if status == 200 { "OK" } else { "Down" };
                     let answer = format!(
                         "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
@@ -474,6 +508,24 @@ mod tests {
     }
 
     /// Binds and releases a port, so connections to it are refused.
+    /// Accepts and holds the connection open without ever answering.
+    async fn stalled_listener() -> String {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = server.accept().await {
+                held.push(stream);
+            }
+        });
+        url
+    }
+
+    /// The embedder for a complete configuration.
+    fn an_embedder(config: &Embedding) -> Embedder {
+        Embedder::from_config(config).unwrap().unwrap()
+    }
+
     async fn dead_port() -> String {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         format!("http://{}/v1", server.local_addr().unwrap())
@@ -481,19 +533,37 @@ mod tests {
 
     #[test]
     fn an_unset_endpoint_leaves_the_feature_off() {
-        assert!(Embedder::from_config(&Embedding::default()).is_none());
+        assert!(matches!(
+            Embedder::from_config(&Embedding::default()),
+            Ok(None)
+        ));
         let config = Embedding {
             endpoint: Some("http://127.0.0.1:1/v1".to_string()),
             ..Embedding::default()
         };
-        assert!(Embedder::from_config(&config).is_none(), "no model, off");
+        assert!(
+            matches!(Embedder::from_config(&config), Ok(None)),
+            "no model, off"
+        );
+    }
+
+    #[test]
+    fn a_zero_timeout_is_refused() {
+        let config = Embedding {
+            timeout_seconds: 0,
+            ..config("http://127.0.0.1:1/v1".to_string(), None)
+        };
+        assert!(
+            matches!(Embedder::from_config(&config), Err(EmbedError::Config(_))),
+            "every call would time out at once"
+        );
     }
 
     #[tokio::test]
     async fn the_request_is_openai_shaped_and_carries_the_key()
     -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, Some("secret-token"))).unwrap();
+        let embedder = an_embedder(&config(url, Some("secret-token")));
         let texts = vec!["model a".to_string(), "harness b".to_string()];
         let vectors = embedder.embed(&texts, now()).await?;
         assert_eq!(vectors, vec![vec![0.0, 0.0, 0.0], vec![1.0, 0.0, 0.0]]);
@@ -513,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn no_key_sends_no_authorization_header() -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         embedder.embed(&["model a".to_string()], now()).await?;
         assert_eq!(seen.lock().await.first().unwrap().authorization, None);
         Ok(())
@@ -523,7 +593,7 @@ mod tests {
     async fn a_trailing_slash_in_the_endpoint_is_tolerated()
     -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(format!("{url}/"), None)).unwrap();
+        let embedder = an_embedder(&config(format!("{url}/"), None));
         embedder.embed(&["a".to_string()], now()).await?;
         assert_eq!(seen.lock().await.first().unwrap().path, "/v1/embeddings");
         Ok(())
@@ -533,7 +603,7 @@ mod tests {
     async fn the_breaker_opens_after_three_failures_and_calls_no_endpoint()
     -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(500).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let text = ["a".to_string()];
         for _ in 0..3 {
             let error = embedder.embed(&text, now()).await.unwrap_err();
@@ -555,18 +625,29 @@ mod tests {
 
     #[tokio::test]
     async fn the_breaker_closes_after_its_window() -> Result<(), Box<dyn std::error::Error>> {
-        let (url, seen) = listener(500).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let status = Arc::new(AtomicU16::new(500));
+        let (url, seen) = listener_with(Arc::clone(&status)).await;
+        let embedder = an_embedder(&config(url, None));
         let text = ["a".to_string()];
-        for _ in 0..3 {
+        for _ in 0..2 {
             let _ = embedder.embed(&text, now()).await;
         }
-        assert!(!embedder.accepts_at(now() + BREAKER_WINDOW - Duration::from_millis(1)));
-        let _ = embedder.embed(&text, now() + BREAKER_WINDOW).await;
-        assert_eq!(
-            seen.lock().await.len(),
-            4,
-            "one call went out past the window"
+        status.store(200, Ordering::SeqCst);
+        embedder.embed(&text, now()).await?;
+        assert_eq!(embedder.failures(), 0, "a success reset the count");
+        status.store(500, Ordering::SeqCst);
+        for _ in 0..BREAKER_THRESHOLD {
+            assert!(embedder.accepts_at(now()));
+            let _ = embedder.embed(&text, now()).await;
+        }
+        assert_eq!(seen.lock().await.len(), 6, "each call reached the endpoint");
+        assert!(
+            !embedder.accepts_at(now()),
+            "three failures in a row opened it"
+        );
+        assert!(
+            embedder.accepts_at(now() + BREAKER_WINDOW),
+            "it closed after the window"
         );
         Ok(())
     }
@@ -574,7 +655,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreachable_endpoint_is_a_transport_failure() {
         let url = dead_port().await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let error = embedder.embed(&["a".to_string()], now()).await.unwrap_err();
         assert!(matches!(error, EmbedError::Transport(_)), "{error:?}");
         assert_eq!(embedder.failures(), 1);
@@ -584,7 +665,7 @@ mod tests {
     async fn the_vector_is_written_on_the_matching_node() -> Result<(), Box<dyn std::error::Error>>
     {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
         session
@@ -648,7 +729,7 @@ mod tests {
     #[tokio::test]
     async fn two_matching_nodes_leave_both_unwritten() -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
         session
@@ -693,7 +774,7 @@ mod tests {
     #[tokio::test]
     async fn a_missing_node_writes_nothing() -> Result<(), Box<dyn std::error::Error>> {
         let (url, _seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
         let error = embed_and_store(
@@ -728,7 +809,7 @@ mod tests {
     async fn a_bad_identifier_is_refused_before_any_call_goes_out()
     -> Result<(), Box<dyn std::error::Error>> {
         let (url, seen) = listener(200).await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let embedder = an_embedder(&config(url, None));
         let store = engram::Database::open(engram::Options::in_memory())?;
         let mut session = store.session()?;
         let error = embed_and_store(
@@ -790,9 +871,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_hung_up_endpoint_is_a_transport_failure() {
-        let url = dead_port().await;
-        let embedder = Embedder::from_config(&config(url, None)).unwrap();
-        assert!(embedder.embed(&["a".to_string()], now()).await.is_err());
+    async fn an_endpoint_that_never_answers_times_out() {
+        let url = stalled_listener().await;
+        let config = Embedding {
+            timeout_seconds: 1,
+            ..config(url, None)
+        };
+        let embedder = an_embedder(&config);
+        let error = embedder.embed(&["a".to_string()], now()).await.unwrap_err();
+        assert!(matches!(error, EmbedError::Timeout), "{error:?}");
+        assert_eq!(embedder.failures(), 1);
     }
 }
