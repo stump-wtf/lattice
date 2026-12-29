@@ -60,12 +60,21 @@ sharing no setting with it. Layered: defaults, then an optional TOML file
 (`--config` or `LATTICE_CONFIG`), then the environment, then flags.
 An empty variable is unset. Unknown keys are refused.
 
+`otel.message_content` (`LATTICE_OTEL__MESSAGE_CONTENT`) is `keep` by default
+or `strip`; an unknown value fails at startup. Credential-like keys and HTTP
+request header prefixes are always emptied. Under `keep`, message-content
+attributes are serialized as JSON on `Span.message_content`; under `strip`
+their values are emptied before projection. Stored content remains until the
+operator deletes the data directory.
+
 ## Tests
 
 - `tests/it/main.rs` is one binary with a module per surface: `http`
   (router via `oneshot`, one table per route), `ingest` (database on disk,
-  real socket, header timeout, shutdown), `cli` (the built binary: exit
-  codes, streams, `--help` snapshots), `parse` (proptest: no input panics).
+  real socket, header timeout, shutdown, both content policies and the store
+  property allowlist), `cli` (the built binary: exit codes, streams,
+  `--help` snapshots, unknown policy startup failure), `parse` (proptest: no
+  input panics).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on
