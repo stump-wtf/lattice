@@ -14,11 +14,13 @@
 //!   envelope too. Both fell through to a plain-text default.
 //! @joestump 12/29/2026 - The receiver decodes with the configured message
 //!   content policy instead of an unconditional strip.
+//! @joestump 12/29/2026 - Content-Type selects JSON or protobuf decoding;
+//!   both share the policy and projection, and other media types get 415.
 use std::time::Duration;
 
 use axum::extract::rejection::BytesRejection;
 use axum::extract::{DefaultBodyLimit, FromRequest, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json as AxumJson, Router};
@@ -122,12 +124,36 @@ fn panicked(_: Box<dyn std::any::Any + Send>) -> Response {
     Error::Panic.into_response()
 }
 
+/// Selects JSON or protobuf from the media type, ignoring parameters.
+/// A missing header keeps the original JSON receiver's behavior.
+// Governing: ADR-0001, REQ-004
+fn encoding(headers: &HeaderMap) -> Result<otel::Encoding, Error> {
+    let Some(value) = headers.get(CONTENT_TYPE) else {
+        return Ok(otel::Encoding::Json);
+    };
+    let media_type = value
+        .to_str()
+        .ok()
+        .and_then(|text| text.split(';').next())
+        .map(str::trim);
+    match media_type {
+        Some(value) if value.eq_ignore_ascii_case("application/json") => Ok(otel::Encoding::Json),
+        Some(value) if value.eq_ignore_ascii_case("application/x-protobuf") => {
+            Ok(otel::Encoding::Protobuf)
+        }
+        _ => Err(Error::UnsupportedMediaType),
+    }
+}
+
 /// Parses the body, calls one function, and returns.
+// Governing: ADR-0001, REQ-004
 async fn traces(
     State(app): State<App>,
+    headers: HeaderMap,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<Accepted>, Error> {
-    let decoded = otel::decode_with_policy(&body?, app.config.otel.message_content)?;
+    let encoding = encoding(&headers)?;
+    let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
     let (traces, writes) = project(app.store.clone(), grouped).await?;
     Ok(Json(Accepted {

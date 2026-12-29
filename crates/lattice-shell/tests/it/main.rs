@@ -6,6 +6,8 @@
 //!   with one table per route, the server tests use a real listener on
 //!   port 0 with a deadline, and the commands run the built binary with
 //!   none of the developer's own settings.
+//! @joestump 12/29/2026 - Added the protobuf surface: encoding parity,
+//!   shared policy, projection and refusal cases.
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -19,6 +21,7 @@ mod gates;
 mod http;
 mod ingest;
 mod parse;
+mod protobuf;
 
 mod common {
     use std::time::Duration;

@@ -10,8 +10,9 @@ What Switchboard is to webhooks, this is to agent telemetry: one binary, an
 embedded graph, no admin console.
 
 **Status: pre-alpha.** The repository holds the scaffold: a Cargo workspace
-with a Verus-proved decision core, an OTLP/JSON receiver, an embedded
-Engram projection, layered configuration, CI and the verification gates.
+with a Verus-proved decision core, an OTLP/JSON and OTLP/protobuf receiver,
+an embedded Engram projection, layered configuration, CI and the verification
+gates.
 Model judges, skill extraction and hill climbing land in later changes.
 
 ## What it will do
@@ -77,12 +78,18 @@ The receiver listens on `127.0.0.1:4318`, with every wait bounded:
 
 Read a run back with `lattice show --data-dir <dir> <trace-id>`, or `--json`.
 
-Point an OpenTelemetry SDK's OTLP/HTTP exporter at it:
+Point an OpenTelemetry SDK's OTLP/HTTP exporter at it. Both encodings are
+accepted at `POST /v1/traces`: `application/json` and `application/x-protobuf`.
+Senders may keep `http/protobuf`; no sender change is needed.
 
 ```
-OTEL_EXPORTER_OTLP_PROTOCOL=http/json
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf
 OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:4318
 ```
+
+`http/json` also works. The receiver applies the same content policy and run
+reconstruction to either encoding. Another media type receives HTTP 415; a
+body that does not decode in the selected encoding receives HTTP 400.
 
 A run is marked with three attributes, all configurable: the agent
 (`lattice.eval.agent`), the run (`lattice.eval.run_id`) and the task
