@@ -221,7 +221,8 @@ impl Embedder {
     }
 }
 
-/// Puts the vectors in input order and refuses a count that does not match.
+/// Puts the vectors in input order and refuses a count that does not match,
+/// an empty or ragged vector, and a value that is not a finite number.
 fn order(body: Response, inputs: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
     if body.data.len() != inputs {
         return Err(EmbedError::Body(format!(
@@ -242,10 +243,35 @@ fn order(body: Response, inputs: usize) -> Result<Vec<Vec<f32>>, EmbedError> {
             }
         }
     }
-    vectors
+    let vectors = vectors
         .into_iter()
         .map(|slot| slot.ok_or_else(|| EmbedError::Body("a vector is missing".to_string())))
-        .collect()
+        .collect::<Result<Vec<Vec<f32>>, EmbedError>>()?;
+    checked(vectors)
+}
+
+fn checked(vectors: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, EmbedError> {
+    let Some(first) = vectors.first() else {
+        return Ok(vectors);
+    };
+    for (index, vector) in vectors.iter().enumerate() {
+        if vector.is_empty() {
+            return Err(EmbedError::Body(format!("vector {index} is empty")));
+        }
+        if vector.len() != first.len() {
+            return Err(EmbedError::Body(format!(
+                "vector {index} has {} values where the first has {}",
+                vector.len(),
+                first.len()
+            )));
+        }
+        if !vector.iter().all(|value| value.is_finite()) {
+            return Err(EmbedError::Body(format!(
+                "vector {index} holds a value that is not a number"
+            )));
+        }
+    }
+    Ok(vectors)
 }
 
 /// The node a vector is written to: the one with `label` whose property
@@ -733,6 +759,34 @@ mod tests {
             }],
         };
         assert!(matches!(order(body, 2), Err(EmbedError::Body(_))));
+    }
+
+    fn body(vectors: &[&[f32]]) -> Response {
+        Response {
+            data: vectors
+                .iter()
+                .enumerate()
+                .map(|(index, embedding)| Datum {
+                    index,
+                    embedding: embedding.to_vec(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn empty_ragged_and_non_finite_vectors_are_refused() {
+        let one = [1.0f32, 0.0];
+        for bad in [
+            body(&[&one, &[]]),
+            body(&[&one, &[1.0]]),
+            body(&[&[f32::NAN, 0.0], &one]),
+            body(&[&[f32::INFINITY, 0.0], &one]),
+        ] {
+            assert!(matches!(order(bad, 2), Err(EmbedError::Body(_))));
+        }
+        let good = order(body(&[&one, &[0.0, 1.0]]), 2).unwrap();
+        assert_eq!(good, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
     }
 
     #[tokio::test]
