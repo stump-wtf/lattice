@@ -15,6 +15,22 @@
 //!   export. Each span keeps its own resource, so a batch from two agents is
 //!   no longer credited to the first. Token counts are read from the integer
 //!   form, where they are sent; they were read from the string form only.
+//!
+//! @joestump 12/28/2026 - Every attribute value type decodes. A
+//!   boolean, a double and an array were dropped, so a run marker sent in
+//!   one of them was never read. A value now has a text form whatever its
+//!   type; an array reads as JSON. Bytes and key-value lists are still not
+//! decoded: no marker is sent in one, and they have no text form.
+//!
+//! @joestump 12/28/2026 - An array is read in the shape OTLP/JSON puts on
+//!   the wire, `arrayValue` holding `values`; the bare list no SDK sends
+//!   made a real export with an array fail to decode. A run marker is a
+//!   string or an integer only, `error.type` a non-empty string only, and
+//!   a token count may be an integral double.
+//!
+//! @joestump-agent 12/28/2026 - A double also reads from a decimal string,
+//!   the other form proto3 JSON allows; one sent that way refused the
+//!   whole export.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -122,6 +138,119 @@ pub struct AnyValue {
     /// Integer form, in decimal.
     #[serde(default, deserialize_with = "decimal")]
     pub int_value: Option<String>,
+    /// Boolean form.
+    #[serde(default)]
+    pub bool_value: Option<bool>,
+    /// Floating-point form. proto3 JSON also writes the special values
+    /// as the strings `NaN`, `Infinity` and `-Infinity`.
+    #[serde(default, deserialize_with = "floating")]
+    pub double_value: Option<f64>,
+    /// Array form, of values of any type.
+    #[serde(default)]
+    pub array_value: Option<ArrayValue>,
+}
+
+/// An array value on the wire: OTLP/JSON nests the elements under
+/// `values`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ArrayValue {
+    /// The elements.
+    #[serde(default)]
+    pub values: Vec<AnyValue>,
+}
+
+impl AnyValue {
+    /// The value as text, for matching markers only. It is not a lookup
+    /// key across types: the string `1`, the integer `1` and the double
+    /// `1` all read `1`. A scalar is itself; an array is JSON, each
+    /// element by the same rule and an empty one `null`. `None` when the
+    /// value is empty or of a type that is not decoded. When a value
+    /// carries more than one form, which no SDK sends, the first in OTLP's
+    /// order wins: string, bool, int, double, array.
+    pub fn text(&self) -> Option<String> {
+        if let Some(text) = &self.string_value {
+            return Some(text.clone());
+        }
+        if let Some(flag) = self.bool_value {
+            return Some(flag.to_string());
+        }
+        if let Some(int) = &self.int_value {
+            return Some(int.clone());
+        }
+        if let Some(double) = self.double_value {
+            return Some(double.to_string());
+        }
+        let items = &self.array_value.as_ref()?.values;
+        Some(serde_json::Value::Array(items.iter().map(|item| item.json()).collect()).to_string())
+    }
+
+    /// The value as an identifier, for the run markers: a string, or an
+    /// integer in its text form. `None` for any other type, so a value
+    /// that carries content, as an array does, is never read as an id.
+    fn identifier(&self) -> Option<String> {
+        self.string_value.clone().or_else(|| self.int_value.clone())
+    }
+
+    /// The value as JSON, for an array's elements: `null` when it is empty.
+    fn json(&self) -> serde_json::Value {
+        if let Some(text) = &self.string_value {
+            return serde_json::Value::String(text.clone());
+        }
+        if let Some(flag) = self.bool_value {
+            return serde_json::Value::Bool(flag);
+        }
+        if let Some(int) = &self.int_value {
+            return int
+                .parse::<i64>()
+                .map(|int| serde_json::Value::Number(int.into()))
+                .unwrap_or_else(|_| serde_json::Value::String(int.clone()));
+        }
+        if let Some(double) = self.double_value {
+            return serde_json::Number::from_f64(double)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::Null);
+        }
+        self.array_value
+            .as_ref()
+            .map(|array| serde_json::Value::Array(array.values.iter().map(Self::json).collect()))
+            .unwrap_or(serde_json::Value::Null)
+    }
+}
+
+/// Reads a double in every form proto3 JSON allows: a number, the same
+/// number in a string, or one of the three strings it gives the special
+/// values. Anything else in a string is not a double. Rust's own `inf` and
+/// `nan` spellings are not on the wire, so a decimal string is parsed only
+/// when it holds nothing but digits, a sign, a point and an exponent.
+fn floating<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Floating {
+        Number(f64),
+        Text(String),
+    }
+    Option::<Floating>::deserialize(deserializer)?
+        .map(|value| {
+            Ok(match value {
+                Floating::Number(number) => number,
+                Floating::Text(text) => match text.as_str() {
+                    "NaN" => f64::NAN,
+                    "Infinity" => f64::INFINITY,
+                    "-Infinity" => f64::NEG_INFINITY,
+                    decimal
+                        if decimal
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte)) =>
+                    {
+                        decimal
+                            .parse()
+                            .map_err(|_| serde::de::Error::custom("not a double"))?
+                    }
+                    _ => return Err(serde::de::Error::custom("not a double")),
+                },
+            })
+        })
+        .transpose()
 }
 
 /// Reads a 64-bit integer in either form proto3 JSON allows, a decimal
@@ -256,14 +385,20 @@ pub fn observe(trace: &Trace) -> Vec<Observation> {
 }
 
 /// Whether a span recorded an error: its status is `Error`, or it carries
-/// `error.type`.
+/// `error.type` as a non-empty string. A `false` or a `0` under that key
+/// is not an error type.
 ///
 /// Governing: ADR-0002, REQ-001.
 pub fn telemetry_error(span: &SpanRecord) -> bool {
     span.status
         .as_ref()
         .is_some_and(|status| status.code == Some(2))
-        || attribute_on(span, "error.type").is_some()
+        || find(span.attributes.as_deref().unwrap_or_default(), "error.type").is_some_and(|value| {
+            value
+                .string_value
+                .as_ref()
+                .is_some_and(|text| !text.is_empty())
+        })
 }
 
 /// The tokens a span reported: the total when it gives one, else input plus
@@ -337,30 +472,37 @@ fn parse_nanos(text: &str) -> Option<u128> {
     text.parse::<u128>().ok()
 }
 
-/// A run marker: from any span of the trace, else from any of their resources.
+/// A run marker: from any span of the trace, else from any of their
+/// resources. Only a string or an integer value is a marker.
 fn marker(spans: &[SpanRecord], name: &str) -> Option<String> {
     spans
         .iter()
-        .find_map(|span| attribute_on(span, name))
+        .find_map(|span| find(span.attributes.as_deref().unwrap_or_default(), name)?.identifier())
         .or_else(|| {
             spans
                 .iter()
-                .find_map(|span| find(&span.resource, name)?.string_value.clone())
+                .find_map(|span| find(&span.resource, name)?.identifier())
         })
-}
-
-fn attribute_on(span: &SpanRecord, name: &str) -> Option<String> {
-    find(span.attributes.as_ref()?, name)?.string_value.clone()
 }
 
 fn integer_on(span: &SpanRecord, name: &str) -> Option<u64> {
     let value = find(span.attributes.as_ref()?, name)?;
-    value
+    let parsed = value
         .int_value
         .as_ref()
-        .or(value.string_value.as_ref())?
-        .parse()
-        .ok()
+        .or(value.string_value.as_ref())
+        .and_then(|text| text.parse().ok());
+    parsed.or_else(|| {
+        // A count a runtime sent as a double, `1234.0`, is still a count.
+        value
+            .double_value
+            .filter(|double| double.fract() == 0.0)
+            .and_then(|double| {
+                (0.0..=u64::MAX as f64)
+                    .contains(&double)
+                    .then_some(double as u64)
+            })
+    })
 }
 
 fn find<'a>(attributes: &'a [KeyValue], name: &str) -> Option<&'a AnyValue> {

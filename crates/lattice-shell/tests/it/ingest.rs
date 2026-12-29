@@ -54,6 +54,256 @@ fn an_unmarked_trace_is_unknown_not_failed() {
     );
 }
 
+/// An export of one span whose only attribute is `key`, set to `value`.
+fn export_with_attribute(key: &str, value: serde_json::Value) -> Vec<u8> {
+    serde_json::json!({
+        "resourceSpans": [{"scopeSpans": [{"spans": [{
+            "traceId": "0102030405060708090a0b0c0d0e0f10",
+            "spanId": "0102030405060708",
+            "name": "agent.run",
+            "startTimeUnixNano": "1",
+            "endTimeUnixNano": "2",
+            "attributes": [{"key": key, "value": value}],
+        }]}]}],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+/// The value of `key` on the trace's first span, read back as text, or
+/// `None` when the decoder dropped it.
+fn attribute_text(value: serde_json::Value) -> Option<String> {
+    let decoded = otel::decode(&export_with_attribute("k", value)).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    traces[0].spans[0]
+        .attributes
+        .as_ref()?
+        .first()?
+        .value
+        .as_ref()?
+        .text()
+}
+
+#[test]
+fn every_scalar_attribute_type_is_read_as_text() {
+    use serde_json::json;
+    let got = [
+        attribute_text(json!({"stringValue": "gpt"})),
+        attribute_text(json!({"boolValue": true})),
+        attribute_text(json!({"intValue": 42})),
+        attribute_text(json!({"intValue": "42"})),
+        attribute_text(json!({"doubleValue": 1.5})),
+        attribute_text(json!({"arrayValue": {"values": []}})),
+        attribute_text(json!({})),
+    ];
+    let want = [
+        Some("gpt".to_string()),
+        Some("true".to_string()),
+        Some("42".to_string()),
+        Some("42".to_string()),
+        Some("1.5".to_string()),
+        Some("[]".to_string()),
+        None,
+    ];
+    assert_eq!(got, want);
+}
+
+#[test]
+fn a_double_in_proto3_string_form_is_not_a_malformed_export() {
+    use serde_json::json;
+    for (wire, text) in [
+        (json!("NaN"), "NaN"),
+        (json!("Infinity"), "inf"),
+        (json!("-Infinity"), "-inf"),
+    ] {
+        assert_eq!(
+            attribute_text(json!({"doubleValue": wire})).as_deref(),
+            Some(text),
+            "a double sent as {wire}"
+        );
+    }
+}
+
+#[test]
+fn a_double_sent_as_a_decimal_string_is_read() {
+    use serde_json::json;
+    // proto3 JSON lets a double arrive as a string holding the number.
+    for (wire, text) in [
+        (json!("1.5"), "1.5"),
+        (json!("-0.25"), "-0.25"),
+        (json!("1e3"), "1000"),
+        (json!("7"), "7"),
+    ] {
+        assert_eq!(
+            attribute_text(json!({"doubleValue": wire})).as_deref(),
+            Some(text),
+            "a double sent as {wire}"
+        );
+    }
+}
+
+#[test]
+fn a_double_string_that_is_not_a_number_is_a_malformed_export() {
+    use serde_json::json;
+    // Only the three proto3 spellings name a special value: Rust's own
+    // `inf` and `nan` are not on the wire.
+    for wire in ["fast", "", "inf", "nan", "infinity", "+Infinity", " 1.5"] {
+        let body = export_with_attribute("k", json!({"doubleValue": wire}));
+        assert!(
+            otel::decode(&body).is_err(),
+            "a double sent as {wire:?} is refused"
+        );
+    }
+}
+
+#[test]
+fn an_array_attribute_is_read_as_json() {
+    let got = attribute_text(serde_json::json!({
+        "arrayValue": {"values": [
+            {"stringValue": "gpt"},
+            {"intValue": "7"},
+            {"boolValue": false},
+            {"doubleValue": 0.25},
+            {"arrayValue": {"values": [{"stringValue": "nested"}]}},
+            {},
+        ]}
+    }));
+    assert_eq!(
+        got.as_deref(),
+        Some(r#"["gpt",7,false,0.25,["nested"],null]"#)
+    );
+}
+
+/// An export as an SDK writes it, with array attributes: a top-level
+/// array, an array holding an array, and an empty array.
+fn export_with_arrays() -> &'static str {
+    r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"crush"}}]},"scopeSpans":[{"scope":{"name":"gen_ai"},"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"chat gpt-5","kind":1,"startTimeUnixNano":"1","endTimeUnixNano":"2","attributes":[{"key":"gen_ai.request.model","value":{"stringValue":"gpt-5"}},{"key":"gen_ai.input.messages","value":{"arrayValue":{"values":[{"stringValue":"hello"},{"arrayValue":{"values":[{"stringValue":"nested"},{"boolValue":true}]}},{"arrayValue":{"values":[]}}]}}},{"key":"gen_ai.usage.total_tokens","value":{"intValue":1234}}]}]}]}]}"#
+}
+
+#[test]
+fn an_export_from_an_sdk_with_arrays_is_accepted() {
+    let body = export_with_arrays();
+    let decoded = otel::decode(body.as_bytes())
+        .unwrap_or_else(|error| panic!("an export with arrays is not malformed: {error:?}"));
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    let texts: Vec<_> = traces[0].spans[0]
+        .attributes
+        .iter()
+        .flatten()
+        .map(|entry| entry.value.as_ref().and_then(|value| value.text()))
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            Some("gpt-5".to_string()),
+            Some(r#"["hello",["nested",true],[]]"#.to_string()),
+            Some("1234".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_marker_is_read_from_a_string_or_an_integer() {
+    use serde_json::json;
+    let mut config = Config::default();
+    config.eval.agent_attribute = "k".to_string();
+    for (value, want) in [
+        (json!({"stringValue": "crush"}), "crush"),
+        (json!({"intValue": "42"}), "42"),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("k", value.clone())).unwrap();
+        let traces = otel::group(&decoded, &config.eval);
+        assert_eq!(traces[0].agent.as_deref(), Some(want), "from {value}");
+    }
+}
+
+#[test]
+fn a_marker_that_carries_content_is_not_an_id() {
+    use serde_json::json;
+    let mut config = Config::default();
+    config.eval.agent_attribute = "k".to_string();
+    config.eval.run_attribute = "k".to_string();
+    for value in [
+        json!({"boolValue": true}),
+        json!({"doubleValue": 7.0}),
+        json!({"arrayValue": {"values": [{"stringValue": "crush"}]}}),
+        json!({"arrayValue": {"values": []}}),
+        json!({}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("k", value.clone())).unwrap();
+        let traces = otel::group(&decoded, &config.eval);
+        assert_eq!(traces[0].agent, None, "{value} is not an agent id");
+        assert_eq!(traces[0].run, None, "{value} is not a run id");
+    }
+}
+
+#[test]
+fn an_error_type_must_be_a_non_empty_string() {
+    use serde_json::json;
+    for (value, is_error) in [
+        (json!({"stringValue": "timeout"}), true),
+        (json!({"stringValue": ""}), false),
+        (json!({"boolValue": false}), false),
+        (json!({"intValue": 0}), false),
+        (
+            json!({"arrayValue": {"values": [{"stringValue": "timeout"}]}}),
+            false,
+        ),
+    ] {
+        let decoded = otel::decode(&export_with_attribute("error.type", value.clone())).unwrap();
+        assert_eq!(
+            otel::telemetry_error(&decoded.spans[0]),
+            is_error,
+            "error.type of {value}"
+        );
+    }
+}
+
+#[test]
+fn an_int_token_count_is_observed() {
+    use serde_json::json;
+    for value in [
+        json!({"intValue": "1234"}),
+        json!({"stringValue": "1234"}),
+        json!({"doubleValue": 1234.0}),
+        json!({"intValue": 1234}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute(
+            "gen_ai.usage.total_tokens",
+            value.clone(),
+        ))
+        .unwrap();
+        let traces = otel::group(&decoded, &Config::default().eval);
+        let observed = otel::observe(&traces[0]);
+        assert_eq!(observed[0].tokens, Some(1234), "tokens from {value}");
+    }
+}
+
+#[test]
+fn a_marker_that_is_not_a_string_is_not_an_outcome() {
+    use serde_json::json;
+    for value in [
+        json!({"boolValue": true}),
+        json!({"intValue": "2"}),
+        json!({"doubleValue": 1.0}),
+        json!({"arrayValue": {"values": [{"stringValue": "success"}]}}),
+    ] {
+        let decoded = otel::decode(&export_with_attribute(
+            "lattice.eval.task_outcome",
+            value.clone(),
+        ))
+        .unwrap();
+        let traces = otel::group(&decoded, &Config::default().eval);
+        assert_eq!(
+            traces[0].outcome,
+            lattice_decision_core::outcome::TaskResult::Unknown,
+            "a {value} marker is not evidence of a failure"
+        );
+    }
+}
+
 #[test]
 fn an_export_lands_in_the_graph_and_survives_a_restart() {
     let dir = temp_dir("durable");
