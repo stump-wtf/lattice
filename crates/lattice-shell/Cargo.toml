@@ -18,6 +18,7 @@ clap = { version = "4", features = ["derive"] }
 engram = { git = "https://github.com/dsamford/engram", tag = "v0.3.1", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "service", "http1"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

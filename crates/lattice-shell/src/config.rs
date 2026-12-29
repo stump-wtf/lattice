@@ -8,6 +8,11 @@
 //! with it.
 //!
 //! @joestump-agent 12/26/2026 - Added with the scaffold.
+//! @joestump 12/28/2026 - Added the `embedding` section (issue #6). Its API
+//!   key is a secret: it is redacted wherever the configuration is printed.
+//! @joestump-agent 12/28/2026 - A type error no longer quotes the value it
+//!   refused: a key under the wrong setting, or one of digits without its
+//!   quotes, was printed in the parse error.
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -25,6 +30,52 @@ pub struct Config {
     pub db: Db,
     /// Judge and experiment settings.
     pub eval: Eval,
+    /// The embedding provider behind LiteLLM.
+    pub embedding: Embedding,
+}
+
+/// The embedding provider. Off until an endpoint is set.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Embedding {
+    /// Base URL of an OpenAI-shaped embeddings API, LiteLLM's for example
+    /// (`http://litellm:4000/v1`). Unset means nothing embeds.
+    pub endpoint: Option<String>,
+    /// The model name the endpoint serves.
+    pub model: Option<String>,
+    /// The bearer token for the endpoint. Never printed.
+    #[serde(serialize_with = "redact")]
+    pub api_key: Option<String>,
+    /// How long one request may take.
+    pub timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for Embedding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Embedding")
+            .field("endpoint", &self.endpoint)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl Default for Embedding {
+    fn default() -> Self {
+        Self {
+            endpoint: None,
+            model: None,
+            api_key: None,
+            timeout_seconds: 10,
+        }
+    }
+}
+
+/// Writes the key's presence, never the key: `check-config` prints the
+/// resolved configuration.
+fn redact<S: serde::Serializer>(key: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    key.as_ref().map(|_| "***").serialize(serializer)
 }
 
 /// Engram connection settings.
@@ -54,6 +105,7 @@ impl Default for Config {
             listen: "127.0.0.1:4318".to_string(),
             db: Db::default(),
             eval: Eval::default(),
+            embedding: Embedding::default(),
         }
     }
 }
@@ -109,6 +161,18 @@ impl Config {
         if let Some(value) = pick(&env, "EVAL__AGENT_ATTRIBUTE")? {
             config.eval.agent_attribute = value;
         }
+        if let Some(value) = pick(&env, "EMBEDDING__ENDPOINT")? {
+            config.embedding.endpoint = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__MODEL")? {
+            config.embedding.model = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__API_KEY")? {
+            config.embedding.api_key = Some(value);
+        }
+        if let Some(value) = pick(&env, "EMBEDDING__TIMEOUT_SECONDS")? {
+            config.embedding.timeout_seconds = value;
+        }
         Ok(config)
     }
 
@@ -119,13 +183,55 @@ impl Config {
                 source,
             },
         })?;
-        toml::from_str(&text).map_err(|source| Error::Config {
+        let mut config: Self = toml::from_str(&text).map_err(|source| Error::Config {
             source: ConfigError::Parse {
                 path: path.clone(),
-                source,
+                message: parse_message(&text, &source),
             },
-        })
+        })?;
+        config.embedding.endpoint = non_empty(config.embedding.endpoint);
+        config.embedding.model = non_empty(config.embedding.model);
+        config.embedding.api_key = non_empty(config.embedding.api_key);
+        Ok(config)
     }
+}
+
+/// Reads an optional string from the file, treating one that is blank as unset.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
+}
+
+/// Describes a parse failure without the source line it points at, which may
+/// hold a secret such as `embedding.api_key`.
+fn parse_message(text: &str, error: &toml::de::Error) -> String {
+    let message = without_value(error.message());
+    match error.span() {
+        Some(span) => {
+            let before = text.get(..span.start).unwrap_or("");
+            let line = before.matches('\n').count().saturating_add(1);
+            format!("{message} (line {line})")
+        }
+        None => message,
+    }
+}
+
+/// Drops the value serde quotes when a setting has the wrong type, keeping
+/// its kind: `invalid type: string "sk-...", expected u64` names what was
+/// refused, and that may be a key put under the wrong setting or written
+/// without its quotes. Every other message passes through unchanged.
+fn without_value(message: &str) -> String {
+    for prefix in ["invalid type: ", "invalid value: "] {
+        let Some(rest) = message.strip_prefix(prefix) else {
+            continue;
+        };
+        // The last one: the refused value may hold the same words.
+        let Some((refused, expected)) = rest.rsplit_once(", expected ") else {
+            continue;
+        };
+        let kind = refused.split(['"', '`']).next().unwrap_or("").trim_end();
+        return format!("{prefix}{kind}, expected {expected}");
+    }
+    message.to_string()
 }
 
 /// Reads one environment variable under the prefix, treating an empty value
@@ -198,6 +304,71 @@ mod tests {
     }
 
     #[test]
+    fn the_embedding_section_is_off_by_default() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config.embedding, Embedding::default());
+        assert_eq!(config.embedding.endpoint, None);
+        assert_eq!(config.embedding.timeout_seconds, 10);
+    }
+
+    #[test]
+    fn the_embedding_variables_and_file_set_their_keys() {
+        let env = |name: &str| match name {
+            "LATTICE_EMBEDDING__ENDPOINT" => Some("http://litellm:4000/v1".to_string()),
+            "LATTICE_EMBEDDING__MODEL" => Some("embed-model".to_string()),
+            "LATTICE_EMBEDDING__API_KEY" => Some("sk-test".to_string()),
+            "LATTICE_EMBEDDING__TIMEOUT_SECONDS" => Some("3".to_string()),
+            _ => None,
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(
+            config.embedding.endpoint.as_deref(),
+            Some("http://litellm:4000/v1")
+        );
+        assert_eq!(config.embedding.model.as_deref(), Some("embed-model"));
+        assert_eq!(config.embedding.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(config.embedding.timeout_seconds, 3);
+    }
+
+    #[test]
+    fn the_embedding_key_is_never_printed() {
+        let config = Embedding {
+            api_key: Some("sk-test".to_string()),
+            ..Embedding::default()
+        };
+        assert!(!format!("{config:?}").contains("sk-test"));
+        assert!(!toml::to_string(&config).unwrap().contains("sk-test"));
+    }
+
+    #[test]
+    fn an_empty_embedding_endpoint_is_unset() {
+        let env = |name: &str| {
+            if name == "LATTICE_EMBEDDING__ENDPOINT" {
+                Some(String::new())
+            } else {
+                None
+            }
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(config.embedding.endpoint, None);
+    }
+
+    #[test]
+    fn blank_strings_in_a_file_are_unset() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-blank-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("blank.toml");
+        let config_text = "[embedding]\nendpoint = \"\"\nmodel = \" \"\napi_key = \"\"\n";
+        std::fs::write(&path, config_text).unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.embedding.endpoint, None);
+        assert_eq!(config.embedding.model, None);
+        assert_eq!(config.embedding.api_key, None);
+        assert_eq!(config.embedding.timeout_seconds, 10);
+    }
+
+    #[test]
     fn a_named_file_that_does_not_exist_is_an_error() {
         let error =
             Config::resolve(Some(&PathBuf::from("/nonexistent/lattice.toml")), no_env).unwrap_err();
@@ -213,6 +384,78 @@ mod tests {
         let error = Config::resolve(Some(&path), no_env).unwrap_err();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(matches!(error, Error::Config { .. }));
+    }
+
+    #[test]
+    fn a_parse_error_does_not_echo_the_offending_line() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-secret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("secret.toml");
+        std::fs::write(&path, "[embedding]\napi_keyy = \"sk-test-secret\"\n").unwrap();
+        let error = Config::resolve(Some(&path), no_env).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!error.to_string().contains("sk-test-secret"));
+        let Error::Config { source } = &error else {
+            panic!("not a config error: {error:?}");
+        };
+        let text = source.to_string();
+        assert!(!text.contains("sk-test-secret"), "{text}");
+        assert!(text.contains("api_keyy"), "{text}");
+        assert!(text.contains("line 2"), "{text}");
+    }
+
+    #[test]
+    fn a_type_error_names_the_kind_and_not_the_value() {
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-type-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            // A key pasted under the wrong setting.
+            (
+                "wrong.toml",
+                "[embedding]\ntimeout_seconds = \"sk-test-secret\"\n",
+            ),
+            // A key of digits written without its quotes.
+            ("digits.toml", "[embedding]\napi_key = 73190428865\n"),
+            // A value that holds the words the message is split on.
+            (
+                "words.toml",
+                "[embedding]\ntimeout_seconds = \"sk-a, expected sk-test-secret\"\n",
+            ),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let error = Config::resolve(Some(&path), no_env).unwrap_err();
+            let Error::Config { source } = &error else {
+                panic!("{name}: not a config error: {error:?}");
+            };
+            // What an operator reads, and what a log line holds.
+            let error = format!("{error}: {source} {error:?}");
+            assert!(!error.contains("sk-"), "{name}: {error}");
+            assert!(!error.contains("73190428865"), "{name}: {error}");
+            assert!(error.contains("invalid type: "), "{name}: {error}");
+            assert!(error.contains(", expected "), "{name}: {error}");
+            assert!(error.contains("line 2"), "{name}: {error}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_message_with_no_value_passes_through() {
+        for message in [
+            "unknown field `api_keyy`, expected one of `endpoint`, `model`",
+            "invalid type: map, expected a string",
+            "string values must be quoted, expected literal string",
+        ] {
+            assert_eq!(without_value(message), message);
+        }
+        assert_eq!(
+            without_value("invalid type: string \"a\", expected u64"),
+            "invalid type: string, expected u64"
+        );
+        assert_eq!(
+            without_value("invalid value: integer `-1`, expected u64"),
+            "invalid value: integer, expected u64"
+        );
     }
 
     #[test]
