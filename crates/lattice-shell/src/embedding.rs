@@ -60,6 +60,9 @@ pub enum EmbedError {
     /// The graph refused the write.
     #[error("the graph refused the vector: {0}")]
     Graph(String),
+    /// More than one node carries the key, so none of them was written to.
+    #[error("{0} names more than one node, none was written")]
+    AmbiguousNode(String),
 }
 
 impl From<reqwest::Error> for EmbedError {
@@ -288,6 +291,25 @@ pub async fn embed_and_store(
         .into_iter()
         .next()
         .ok_or_else(|| EmbedError::Body("no vector came back".to_string()))?;
+    let name = format!("{}.{} = {}", node.label, node.key, node.value);
+    let lookup = format!(
+        "MATCH (n:{label} {{{key}: $value}}) RETURN count(n)",
+        label = node.label,
+        key = node.key,
+    );
+    let mut rows = session.run(&lookup, [("value", Param::from(node.value.to_string()))])?;
+    let mut matched: Vec<String> = Vec::new();
+    for row in rows.by_ref() {
+        if let Some(value) = row?.get(0) {
+            matched.push(value.to_string());
+        }
+    }
+    rows.summary();
+    match matched.as_slice() {
+        [count] if count == "1" => {}
+        [_] => return Err(EmbedError::NoNode(name)),
+        _ => return Err(EmbedError::AmbiguousNode(name)),
+    }
     let statement = format!(
         "MATCH (n:{label} {{{key}: $value}}) WITH n \
          CALL db.create.setNodeVectorProperty(n, '{VECTOR_PROPERTY}', $vector) RETURN count(n)",
@@ -298,22 +320,19 @@ pub async fn embed_and_store(
         &statement,
         [
             ("value", Param::from(node.value.to_string())),
-            ("vector", Param::Vector(vector.clone())),
+            ("vector", Param::Vector(vector)),
         ],
     )?;
-    let mut matched: Vec<String> = Vec::new();
+    let mut written: Vec<String> = Vec::new();
     for row in rows.by_ref() {
         if let Some(value) = row?.get(0) {
-            matched.push(value.to_string());
+            written.push(value.to_string());
         }
     }
     rows.summary();
-    match matched.as_slice() {
+    match written.as_slice() {
         [count] if count == "1" => Ok(()),
-        _ => Err(EmbedError::NoNode(format!(
-            "{}.{} = {}",
-            node.label, node.key, node.value
-        ))),
+        _ => Err(EmbedError::Graph(format!("{name} was not written"))),
     }
 }
 
@@ -588,6 +607,51 @@ mod tests {
         )?;
         let mut answered = 0;
         for row in others.by_ref() {
+            let row = row?;
+            assert_eq!(
+                row.get(0).map(|value| value.to_string()).as_deref(),
+                Some("0")
+            );
+            answered += 1;
+        }
+        assert_eq!(answered, 1);
+        store.close()?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn two_matching_nodes_leave_both_unwritten() -> Result<(), Box<dyn std::error::Error>> {
+        let (url, seen) = listener(200).await;
+        let embedder = Embedder::from_config(&config(url, None)).unwrap();
+        let store = engram::Database::open(engram::Options::in_memory())?;
+        let mut session = store.session()?;
+        session
+            .run(
+                "CREATE (:EmbedDoc {name: 'twin'}), (:EmbedDoc {name: 'twin'})",
+                (),
+            )?
+            .summary();
+        let error = embed_and_store(
+            &embedder,
+            &mut session,
+            &NodeKey {
+                label: "EmbedDoc",
+                key: "name",
+                value: "twin",
+            },
+            "a",
+            now(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, EmbedError::AmbiguousNode(_)), "{error:?}");
+        assert_eq!(seen.lock().await.len(), 1, "one embedding was requested");
+        let mut rows = session.run(
+            "MATCH (n:EmbedDoc {name: 'twin'}) WHERE n.embedding IS NOT NULL RETURN count(n)",
+            (),
+        )?;
+        let mut answered = 0;
+        for row in rows.by_ref() {
             let row = row?;
             assert_eq!(
                 row.get(0).map(|value| value.to_string()).as_deref(),
