@@ -1,6 +1,6 @@
-//! The OTLP normalizer: decodes an export, reconstructs traces by
-//! `trace_id`, and folds each run into the pure observations the core
-//! decides on. No decision is made here.
+//! The OTLP normalizer: decodes JSON and protobuf exports into one shape,
+//! reconstructs traces by `trace_id`, and folds each run into the pure
+//! observations the core decides on. No decision is made here.
 //!
 //! OTLP acknowledgement is not end-to-end delivery, so the same export may
 //! arrive twice. Deduplication lives in the store, keyed on
@@ -46,6 +46,10 @@
 //! @joestump-agent 12/28/2026 - A double also reads from a decimal string,
 //!   the other form proto3 JSON allows; one sent that way refused the
 //!   whole export.
+//!
+//! @joestump 12/29/2026 - OTLP/protobuf uses the published generated
+//!   messages and converts into this same shape before the shared
+//!   validation, content policy and run reconstruction.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -55,8 +59,16 @@ use crate::config::{Eval as EvalConfig, MessageContent};
 use crate::error::Error;
 use lattice_decision_core::outcome::{Observation, SpanId, TaskResult, TraceId};
 
+mod protobuf;
+
+/// The encoding named by the receiver's Content-Type header.
+pub(crate) enum Encoding {
+    Json,
+    Protobuf,
+}
+
 /// The top level of an OTLP/JSON trace export.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TracesData {
     /// The resource spans in the export. Absent means an empty batch,
@@ -66,7 +78,7 @@ pub struct TracesData {
 }
 
 /// One OTLP resource span, as the JSON encoding carries it.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ResourceSpans {
     /// The resource that produced the spans.
@@ -77,7 +89,7 @@ pub struct ResourceSpans {
 }
 
 /// One OTLP scope, holding spans.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ScopeSpans {
     /// The spans themselves.
@@ -86,7 +98,7 @@ pub struct ScopeSpans {
 }
 
 /// The resource that produced telemetry.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Resource {
     /// Attribute list, as OTLP/JSON encodes it.
@@ -94,7 +106,7 @@ pub struct Resource {
 }
 
 /// One OTLP span.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpanRecord {
     /// The 16-byte trace identifier, hex.
@@ -126,7 +138,7 @@ pub struct SpanRecord {
 }
 
 /// A span's status.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     /// 0 is unset, 1 is ok, 2 is error.
@@ -134,7 +146,7 @@ pub struct Status {
 }
 
 /// An attribute.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct KeyValue {
     /// The attribute key.
@@ -144,7 +156,7 @@ pub struct KeyValue {
 }
 
 /// An attribute value, tagged by kind.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnyValue {
     /// String form.
@@ -167,7 +179,7 @@ pub struct AnyValue {
 
 /// An array value on the wire: OTLP/JSON nests the elements under
 /// `values`.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 pub struct ArrayValue {
     /// The elements.
     #[serde(default)]
@@ -287,6 +299,7 @@ fn decimal<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>,
 }
 
 /// A decoded export: every span it carried.
+#[derive(Debug, PartialEq)]
 pub struct Export {
     /// The spans, in arrival order.
     pub spans: Vec<SpanRecord>,
@@ -305,6 +318,31 @@ pub fn decode(body: &[u8]) -> Result<Export, Error> {
 pub fn decode_with_policy(body: &[u8], policy: MessageContent) -> Result<Export, Error> {
     let export: TracesData = serde_json::from_slice(body)
         .map_err(|error| Error::MalformedExport(format!("not OTLP/JSON: {error}")))?;
+    normalize(export, policy)
+}
+
+/// Decodes an OTLP/protobuf export and applies the same content policy as
+/// JSON. The generated prost message is converted before shared validation.
+// Governing: ADR-0001, REQ-001, REQ-002, REQ-004
+pub fn decode_protobuf_with_policy(body: &[u8], policy: MessageContent) -> Result<Export, Error> {
+    normalize(protobuf::decode(body)?, policy)
+}
+
+/// Selects the decoder after the receiver has checked Content-Type.
+// Governing: ADR-0001, REQ-004
+pub(crate) fn decode_with_encoding(
+    body: &[u8],
+    encoding: Encoding,
+    policy: MessageContent,
+) -> Result<Export, Error> {
+    match encoding {
+        Encoding::Json => decode_with_policy(body, policy),
+        Encoding::Protobuf => decode_protobuf_with_policy(body, policy),
+    }
+}
+
+// Governing: ADR-0001, REQ-001, REQ-002, REQ-004
+fn normalize(export: TracesData, policy: MessageContent) -> Result<Export, Error> {
     let mut spans = Vec::new();
     for resource_spans in export.resource_spans {
         let resource = Arc::new(
@@ -441,6 +479,7 @@ fn content_object(attributes: &[KeyValue]) -> serde_json::Map<String, serde_json
 }
 
 /// The spans of one trace, grouped, with the run markers read from them.
+#[derive(Debug, PartialEq)]
 pub struct Trace {
     /// The trace's identifier, decoded.
     pub id: TraceId,

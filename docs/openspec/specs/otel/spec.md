@@ -60,3 +60,39 @@ not scrub data already stored.
   `strip`
 - **THEN** the previously stored content remains until the data directory is
   deleted
+
+### REQ-004: The receiver accepts OTLP/JSON and OTLP/protobuf
+
+The system SHALL select the trace decoder from the request's `Content-Type`:
+`application/json` or `application/x-protobuf`, ignoring media-type parameters
+and matching case-insensitively. A missing header SHALL retain JSON behavior.
+Both encodings SHALL normalize resources, scopes, spans and supported attribute
+values into the same shape before validation, content policy, run reconstruction
+and projection. An unsupported media type SHALL receive HTTP 415 with error code
+`unsupported_media_type`. A malformed body in either encoding SHALL receive
+HTTP 400 with error code `malformed_export`.
+
+#### Scenario: equivalent JSON and protobuf exports
+
+- **WHEN** the same export arrives as OTLP/JSON and OTLP/protobuf
+- **THEN** both produce identical normalized spans and reconstructed runs,
+  including integer markers and nested array attributes
+
+#### Scenario: protobuf credentials under either policy
+
+- **WHEN** a protobuf export carries credential-like attributes under `keep`
+  or `strip`
+- **THEN** their values are emptied before projection, while message-content
+  attributes follow the configured policy
+
+#### Scenario: an unsupported media type
+
+- **WHEN** `POST /v1/traces` names a media type other than the two accepted
+  encodings
+- **THEN** the receiver answers HTTP 415 with `unsupported_media_type`
+
+#### Scenario: malformed protobuf
+
+- **WHEN** an `application/x-protobuf` body cannot be decoded as an OTLP trace
+  request
+- **THEN** the receiver answers HTTP 400 with `malformed_export`
