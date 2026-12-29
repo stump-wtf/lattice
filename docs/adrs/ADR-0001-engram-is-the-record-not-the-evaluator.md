@@ -42,7 +42,11 @@ gate, and every decision among those is made in `lattice-decision-core`.
 The graph is a **projection**. Raw exports are not stored; a span's
 attributes the projection did not read are lost, and the runtime that
 emitted the trace stays the source of truth for what happened. Rebuilding
-from a re-export is the recovery path.
+from a re-export is the recovery path. Message attributes selected by
+`otel.message_content = keep` are read by the projection and serialized as
+JSON on their span; `strip` empties them before projection, and credential-like
+attributes are always emptied. Anything stored is retained until the operator
+deletes the data directory.
 
 ### Consequences
 

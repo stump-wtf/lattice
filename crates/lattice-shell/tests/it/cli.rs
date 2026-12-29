@@ -76,6 +76,34 @@ fn check_config_prints_only_toml_on_stdout() {
 }
 
 #[test]
+fn check_config_prints_the_message_content_policy() {
+    let out = run(&["check-config"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: toml::Value = toml::from_str(&stdout).unwrap();
+    assert_eq!(parsed["otel"]["message_content"].as_str(), Some("keep"));
+    let out = lattice(&["check-config"])
+        .env("LATTICE_OTEL__MESSAGE_CONTENT", "strip")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: toml::Value = toml::from_str(&stdout).unwrap();
+    assert_eq!(parsed["otel"]["message_content"].as_str(), Some("strip"));
+}
+
+#[test]
+fn an_unknown_message_content_policy_fails_at_startup() {
+    let out = lattice(&["serve"])
+        .env("LATTICE_OTEL__MESSAGE_CONTENT", "bananas")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("expected keep or strip"), "{stderr}");
+    assert!(!stderr.contains("bananas"), "{stderr}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
 fn an_environment_variable_reaches_check_config() {
     let out = lattice(&["check-config"])
         .env("LATTICE_LISTEN", "127.0.0.1:9")

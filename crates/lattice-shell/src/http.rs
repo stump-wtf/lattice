@@ -12,6 +12,8 @@
 //!   token and a deadline. The hand-rolled loop had none of them.
 //! @joestump 12/26/2026 - An oversized body and a panic answer the error
 //!   envelope too. Both fell through to a plain-text default.
+//! @joestump 12/29/2026 - The receiver decodes with the configured message
+//!   content policy instead of an unconditional strip.
 use std::time::Duration;
 
 use axum::extract::rejection::BytesRejection;
@@ -125,7 +127,7 @@ async fn traces(
     State(app): State<App>,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<Accepted>, Error> {
-    let decoded = otel::decode(&body?)?;
+    let decoded = otel::decode_with_policy(&body?, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
     let (traces, writes) = project(app.store.clone(), grouped).await?;
     Ok(Json(Accepted {

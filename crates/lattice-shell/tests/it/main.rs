@@ -36,6 +36,13 @@ mod common {
         }
     }
 
+    /// An `App` with the given message-content policy.
+    pub fn app_with_message_content(policy: lattice_shell::config::MessageContent) -> App {
+        let mut app = app();
+        app.config.otel.message_content = policy;
+        app
+    }
+
     /// A two-span trace whose root carries the three run markers.
     pub fn export(outcome: &str) -> Vec<u8> {
         format!(
