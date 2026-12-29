@@ -27,6 +27,10 @@
 //!   made a real export with an array fail to decode. A run marker is a
 //!   string or an integer only, `error.type` a non-empty string only, and
 //!   a token count may be an integral double.
+//!
+//! @joestump-agent 12/28/2026 - A double also reads from a decimal string,
+//!   the other form proto3 JSON allows; one sent that way refused the
+//!   whole export.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -213,8 +217,11 @@ impl AnyValue {
     }
 }
 
-/// Reads a double as a number, or as the string proto3 JSON gives its
-/// special values, so an export carrying one is not refused.
+/// Reads a double in every form proto3 JSON allows: a number, the same
+/// number in a string, or one of the three strings it gives the special
+/// values. Anything else in a string is not a double. Rust's own `inf` and
+/// `nan` spellings are not on the wire, so a decimal string is parsed only
+/// when it holds nothing but digits, a sign, a point and an exponent.
 fn floating<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -230,6 +237,15 @@ fn floating<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D
                     "NaN" => f64::NAN,
                     "Infinity" => f64::INFINITY,
                     "-Infinity" => f64::NEG_INFINITY,
+                    decimal
+                        if decimal
+                            .bytes()
+                            .all(|byte| byte.is_ascii_digit() || b"+-.eE".contains(&byte)) =>
+                    {
+                        decimal
+                            .parse()
+                            .map_err(|_| serde::de::Error::custom("not a double"))?
+                    }
                     _ => return Err(serde::de::Error::custom("not a double")),
                 },
             })

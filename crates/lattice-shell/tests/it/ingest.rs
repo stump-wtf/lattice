@@ -126,6 +126,38 @@ fn a_double_in_proto3_string_form_is_not_a_malformed_export() {
 }
 
 #[test]
+fn a_double_sent_as_a_decimal_string_is_read() {
+    use serde_json::json;
+    // proto3 JSON lets a double arrive as a string holding the number.
+    for (wire, text) in [
+        (json!("1.5"), "1.5"),
+        (json!("-0.25"), "-0.25"),
+        (json!("1e3"), "1000"),
+        (json!("7"), "7"),
+    ] {
+        assert_eq!(
+            attribute_text(json!({"doubleValue": wire})).as_deref(),
+            Some(text),
+            "a double sent as {wire}"
+        );
+    }
+}
+
+#[test]
+fn a_double_string_that_is_not_a_number_is_a_malformed_export() {
+    use serde_json::json;
+    // Only the three proto3 spellings name a special value: Rust's own
+    // `inf` and `nan` are not on the wire.
+    for wire in ["fast", "", "inf", "nan", "infinity", "+Infinity", " 1.5"] {
+        let body = export_with_attribute("k", json!({"doubleValue": wire}));
+        assert!(
+            otel::decode(&body).is_err(),
+            "a double sent as {wire:?} is refused"
+        );
+    }
+}
+
+#[test]
 fn an_array_attribute_is_read_as_json() {
     let got = attribute_text(serde_json::json!({
         "arrayValue": {"values": [
