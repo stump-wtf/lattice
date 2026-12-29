@@ -60,9 +60,11 @@ pub enum EmbedError {
     /// No node matched.
     #[error("no node matched {0}")]
     NoNode(String),
-    /// The graph refused the write.
+    /// The embedding settings cannot be used: a zero timeout, or an HTTP
+    /// client that could not be built.
     #[error("the embedding configuration is not usable: {0}")]
     Config(String),
+    /// The graph refused the write.
     #[error("the graph refused the vector: {0}")]
     Graph(String),
     /// More than one node carries the key, so none of them was written to.
@@ -300,8 +302,6 @@ fn checked(vectors: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, EmbedError> {
     Ok(vectors)
 }
 
-/// The node a vector is written to: the one with `label` whose property
-/// `key` holds `value`.
 /// Whether `part` can go into a Cypher statement unquoted.
 fn is_identifier(part: &str) -> bool {
     let mut chars = part.chars();
@@ -311,6 +311,8 @@ fn is_identifier(part: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// The node a vector is written to: the one with `label` whose property
+/// `key` holds `value`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NodeKey<'a> {
     /// The node label, as the schema spells it.

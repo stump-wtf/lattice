@@ -137,10 +137,12 @@ one to point at, because it already fronts the model providers.
 | `embedding.api_key` | unset | Sent as `Authorization: Bearer <key>`; sent only when set |
 | `embedding.timeout_seconds` | `10` | Bound on one request |
 
-With no endpoint nothing embeds and startup is unchanged. When the
-endpoint fails three times in a row the breaker opens for 30 seconds and
-calls fail fast without reaching it, so a model that is down never hangs
-ingest: the run is stored without a vector.
+With no endpoint nothing embeds and startup is unchanged. Nothing calls
+the provider yet: the keys are read, and ingest stores every run without a
+vector until a later change wires it in. The provider itself is built so
+that a model that is down cannot hang its caller: when the endpoint fails
+three times in a row the breaker opens for 30 seconds and calls fail fast
+without reaching it.
 
 ```toml
 [embedding]
