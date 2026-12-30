@@ -8,6 +8,8 @@
 //!   none of the developer's own settings.
 //! @joestump 12/29/2026 - The test app carries a writer token, and helpers
 //!   build apps with zero, one or many tokens.
+//! @joestump 12/29/2026 - Added the protobuf surface: encoding parity,
+//!   shared policy, projection and refusal cases.
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -21,6 +23,7 @@ mod gates;
 mod http;
 mod ingest;
 mod parse;
+mod protobuf;
 
 mod common {
     use std::time::Duration;

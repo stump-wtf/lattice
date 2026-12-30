@@ -9,6 +9,8 @@
 //!   `Code::status()` beside `Code::exit()`, so the server and the CLI
 //!   cannot drift.
 //! @joestump 12/29/2026 - Added the unauthorized code for the trace receiver.
+//! @joestump 12/29/2026 - Added the unsupported media type refusal for
+//!   OTLP encodings the trace receiver cannot decode.
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -30,6 +32,8 @@ pub enum Code {
     InvalidEvaluation,
     /// Writing to the database timed out.
     DatabaseTimeout,
+    /// The request named an OTLP encoding the receiver does not accept.
+    UnsupportedMediaType,
     /// A body axum refused: not JSON, or the wrong shape.
     BodyRefused,
     /// A body over the size limit.
@@ -48,9 +52,10 @@ impl Code {
             Code::Config => "invalid configuration",
             Code::Unauthorized => "a valid writer token is required",
             Code::Database => "database unavailable",
-            Code::MalformedExport => "the export was not valid OTLP/JSON",
+            Code::MalformedExport => "the export was not valid OTLP",
             Code::InvalidEvaluation => "the evaluation was invalid",
             Code::DatabaseTimeout => "database write timed out",
+            Code::UnsupportedMediaType => "the content type was not supported",
             Code::BodyRefused => "the request body was refused",
             Code::BodyTooLarge => "the request body was too large",
             Code::NoRoute => "no such route",
@@ -67,6 +72,7 @@ impl Code {
             Code::MalformedExport => 400,
             Code::InvalidEvaluation => 400,
             Code::DatabaseTimeout => 503,
+            Code::UnsupportedMediaType => 415,
             Code::BodyRefused => 400,
             Code::BodyTooLarge => 413,
             Code::NoRoute => 404,
@@ -83,6 +89,7 @@ impl Code {
             Code::MalformedExport => 2,
             Code::InvalidEvaluation => 2,
             Code::DatabaseTimeout => 1,
+            Code::UnsupportedMediaType => 2,
             Code::BodyRefused => 2,
             Code::BodyTooLarge => 2,
             Code::NoRoute => 5,
@@ -116,6 +123,9 @@ pub enum Error {
     /// Writing to the database timed out.
     #[error("database write timed out")]
     DatabaseTimeout,
+    /// The request named an unsupported OTLP encoding.
+    #[error("unsupported content type")]
+    UnsupportedMediaType,
     /// A body axum refused: not JSON, or the wrong shape.
     #[error("body refused: {0}")]
     BodyRefused(String),
@@ -149,6 +159,7 @@ impl Error {
             Error::MalformedExport(_) => Code::MalformedExport,
             Error::InvalidEvaluation(_) => Code::InvalidEvaluation,
             Error::DatabaseTimeout => Code::DatabaseTimeout,
+            Error::UnsupportedMediaType => Code::UnsupportedMediaType,
             Error::BodyRefused(_) => Code::BodyRefused,
             Error::BodyTooLarge => Code::BodyTooLarge,
             Error::Panic => Code::Panic,
@@ -199,6 +210,7 @@ impl Code {
             Code::MalformedExport => "malformed_export",
             Code::InvalidEvaluation => "invalid_evaluation",
             Code::DatabaseTimeout => "database_timeout",
+            Code::UnsupportedMediaType => "unsupported_media_type",
             Code::BodyRefused => "body_refused",
             Code::BodyTooLarge => "body_too_large",
             Code::NoRoute => "not_found",

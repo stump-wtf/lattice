@@ -9,8 +9,18 @@ One binary, an embedded Engram graph, no admin console.
 
 - `crates/lattice-decision-core`: the decision core. Outcome derivation,
   evaluation lineage, the promotion gate.
-- `crates/lattice-shell`: the shell. The binary, the OTLP receiver, the
-  Engram adapter, configuration, logging.
+- `crates/lattice-shell`: the shell. The binary, the OTLP/JSON and
+  OTLP/protobuf receiver, the Engram adapter, configuration, logging.
+  Protobuf uses the published `opentelemetry-proto` prost messages and
+  `prost`, with no local protoc build step.
+
+## OTLP receiver
+
+`POST /v1/traces` selects its decoder from `Content-Type`:
+`application/json` or `application/x-protobuf`. Both normalize to the same
+span shape before the content policy, run reconstruction and store. An
+unsupported media type receives 415 through the shell's error enum.
+`GET /healthz` is the health route.
 
 ## The core boundary (ADR-0003)
 
@@ -86,7 +96,8 @@ on the `ingested` log line and as `Run.writer_name`.
   (router via `oneshot`, one table per route, writer-token checks), `ingest`
   (database on disk, real socket, header timeout, shutdown, refused request
   answered before the body is sent, both content policies and the store
-  property allowlist), `cli` (the built binary: exit codes, streams,
+  property allowlist), `protobuf` (JSON/protobuf parity, policy and refusals),
+  `cli` (the built binary: exit codes, streams,
   `--help` snapshots, loopback startup rule, captured-output secret checks,
   unknown policy startup failure), `parse` (proptest: no input panics).
 - A name is a sentence true when it passes. Got comes first.
