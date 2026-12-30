@@ -2,6 +2,9 @@
 //!
 //! @joestump 12/29/2026 - Added writer-token configuration checks, the
 //!   loopback startup rule, and a captured-output secret test.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #8: the `similar` command,
+//!   run through the built binary against a directory on disk.
 use std::process::{Command, Output};
 
 /// The binary cargo built, with none of the developer's own settings.
@@ -411,6 +414,137 @@ fn show_prints_a_run_as_tsv_and_json() {
         "an unknown trace is empty, not an error"
     );
     assert!(missing.stdout.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn similar_prints_nearest_runs_with_score_and_trace_id() {
+    // Write four runs through the library into a directory on disk: the
+    // query's, a near neighbour, a far one, and one carrying no vector.
+    // Close the store, then read it back with the built binary, the way an
+    // operator would.
+    let dir = std::env::temp_dir().join(format!("lattice-similar-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store = lattice_shell::store::Store::open(Some(&dir)).unwrap();
+    let export = |trace: &str, error: &str| {
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"crush"}}}}]}},"scopeSpans":[{{"spans":[
+                {{"traceId":"{trace}","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900"}},
+                {{"traceId":"{trace}","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[{{"key":"error.type","value":{{"stringValue":"{error}"}}}}]}}
+            ]}}]}}]}}"#
+        )
+    };
+    const QUERY: &str = "0102030405060708090a0b0c0d0e0f10";
+    const NEAR: &str = "ff02030405060708090a0b0c0d0e0f10";
+    const FAR: &str = "0002030405060708090a0b0c0d0e0f10";
+    const VECTORLESS: &str = "1102030405060708090a0b0c0d0e0f10";
+    for (trace, error) in [
+        (QUERY, "timeout"),
+        (NEAR, "timeout"),
+        (FAR, "quota"),
+        (VECTORLESS, "quota"),
+    ] {
+        let decoded = lattice_shell::otel::decode(export(trace, error).as_bytes()).unwrap();
+        for trace_grouped in lattice_shell::otel::group(&decoded, &Default::default()) {
+            store.write_trace(&trace_grouped, None).unwrap();
+        }
+    }
+    store
+        .query(
+            "MATCH (r:Run {trace_id: '0102030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [1.0, 0.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    store
+        .query(
+            "MATCH (r:Run {trace_id: 'ff02030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [0.9, 0.1, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    store
+        .query(
+            "MATCH (r:Run {trace_id: '0002030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [0.0, 1.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    store.close().unwrap();
+
+    // TSV: trace id and score, nearest first. The query's own run leads.
+    let tsv = lattice(&["similar", QUERY])
+        .env("LATTICE_DB__PATH", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        tsv.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&tsv.stderr)
+    );
+    let text = String::from_utf8_lossy(&tsv.stdout);
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 4, "{text}");
+    assert_eq!(rows[0][0], QUERY, "{text}");
+    let position = |trace: &str| rows.iter().position(|row| row[0] == trace);
+    assert!(
+        position(NEAR).unwrap() < position(FAR).unwrap(),
+        "the near neighbour before the far one: {text}"
+    );
+    for row in &rows {
+        assert!(!row[1].is_empty(), "{text}");
+        row[1]
+            .parse::<f64>()
+            .unwrap_or_else(|e| panic!("score {:?}: {e}", row[1]));
+    }
+
+    // --limit keeps the nearest only.
+    let limited = lattice(&["similar", QUERY, "--limit", "1"])
+        .env("LATTICE_DB__PATH", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(limited.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&limited.stdout);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.starts_with(QUERY), "{text}");
+
+    // --json as for show.
+    let json = lattice(&["similar", QUERY, "--json", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(json.status.code(), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value[0]["trace_id"], QUERY, "{value}");
+    assert!(value[0]["score"].is_string(), "{value}");
+
+    // An unknown trace is an error, not an empty list.
+    let missing = lattice(&["similar", "ffffffffffffffffffffffffffffffff"])
+        .env("LATTICE_DB__PATH", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        missing.status.code(),
+        Some(5),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        stderr.contains("no run for trace ffffffffffffffffffffffffffffffff"),
+        "{stderr}"
+    );
+
+    // A run without a vector is an error, not an empty list.
+    let vectorless = lattice(&["similar", VECTORLESS])
+        .env("LATTICE_DB__PATH", &dir)
+        .output()
+        .unwrap();
+    assert_eq!(vectorless.status.code(), Some(5));
+    let stderr = String::from_utf8_lossy(&vectorless.stderr);
+    assert!(stderr.contains("no vector"), "{stderr}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

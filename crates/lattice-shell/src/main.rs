@@ -13,6 +13,11 @@
 //!
 //! @joestump 12/29/2026 - `serve` refuses a non-loopback listen address when
 //!   no writer token is configured. `check-config` still accepts that file.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #8: `similar <trace-id>`
+//!   runs the graph's hybrid search over the run's own vector and text and
+//!   prints the nearest runs, so a trajectory can be found by what it looks
+//!   like, not only by its identifier.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -62,6 +67,20 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Find the runs nearest one trace, by its vector and text
+    Similar {
+        /// The trace identifier to search from, as 32 hex characters
+        trace: String,
+        /// Engram data directory [env: LATTICE_DB__PATH]
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Print JSON instead of TSV
+        #[arg(long)]
+        json: bool,
+        /// How many runs to return
+        #[arg(long, default_value_t = 10)]
+        limit: usize,
+    },
 }
 
 #[tokio::main]
@@ -106,6 +125,37 @@ async fn main() -> ExitCode {
                 Err(error) => return fail(Error::Database(error)),
             };
             match show(&store, &trace, json) {
+                Ok(text) => {
+                    let code = if let Err(error) = emit(&text) {
+                        pipe(error)
+                    } else {
+                        ExitCode::SUCCESS
+                    };
+                    if let Err(error) = store.close() {
+                        return fail(Error::Database(error));
+                    }
+                    code
+                }
+                Err(error) => {
+                    let _ = store.close();
+                    return fail(error);
+                }
+            }
+        }
+        Command::Similar {
+            trace,
+            data_dir,
+            json,
+            limit,
+        } => {
+            let Some(path) = data_dir.or(config.db.path) else {
+                return fail(Error::NoDatabase);
+            };
+            let store = match Store::open(Some(&path)) {
+                Ok(store) => store,
+                Err(error) => return fail(Error::Database(error)),
+            };
+            match similar(&store, &trace, limit, json) {
                 Ok(text) => {
                     let code = if let Err(error) = emit(&text) {
                         pipe(error)
@@ -211,6 +261,75 @@ fn show(store: &Store, trace: &str, json: bool) -> Result<String, Error> {
                     "trace_id": row.first(),
                     "run_id": row.get(1),
                     "task_outcome": row.get(2),
+                })
+            })
+            .collect();
+        return serde_json::to_string_pretty(&runs)
+            .map_err(|error| Error::InvalidEvaluation(error.to_string()));
+    }
+    let mut out = String::new();
+    for row in rows {
+        out.push_str(&row.join("\t"));
+        out.push('\n');
+    }
+    Ok(out)
+}
+
+/// The runs nearest one trace, by the graph's own hybrid search: the run's
+/// vector through the vector index and its text through the fulltext index,
+/// fused by ranked reciprocal fusion, nearest first. An unknown trace and a
+/// run without a vector are errors, not an empty list: the search was asked
+/// for and the graph could not serve it.
+fn similar(store: &Store, trace: &str, limit: usize, json: bool) -> Result<String, Error> {
+    let runs = store
+        .run_for_trace(trace, "MATCH (r:Run {trace_id: $trace}) RETURN count(r)")
+        .map_err(Error::Database)?;
+    let count = runs
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or_default();
+    if count == 0 {
+        return Err(Error::Search(format!("no run for trace {trace}")));
+    }
+    let vectorless = store
+        .run_for_trace(
+            trace,
+            "MATCH (r:Run {trace_id: $trace}) WHERE r.embedding IS NULL RETURN count(r)",
+        )
+        .map_err(Error::Database)?;
+    let vectorless = vectorless
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or_default();
+    if vectorless > 0 {
+        return Err(Error::Search(
+            "the run carries no vector: nothing has embedded it yet".to_string(),
+        ));
+    }
+    let rows = store
+        .run_for_trace(
+            trace,
+            &format!(
+                "MATCH (r:Run {{trace_id: $trace}})
+                 WITH r.embedding AS vec, coalesce(r.search_text, '') AS text
+                 CALL engram.search.hybrid({{sources: [
+                     {{name: 'dense', vector: {{index: 'run_embedding', query: vec, k: {limit}}}}},
+                     {{name: 'lexical', fulltext: {{index: 'run_text', query: text, k: {limit}}}}}
+                 ], limit: {limit}}})
+                 YIELD node, score
+                 RETURN node.trace_id, score"
+            ),
+        )
+        .map_err(Error::Database)?;
+    if json {
+        let runs: Vec<serde_json::Value> = rows
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "trace_id": row.first(),
+                    "score": row.get(1),
                 })
             })
             .collect();
