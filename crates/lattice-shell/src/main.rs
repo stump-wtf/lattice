@@ -161,7 +161,12 @@ async fn run(config: Config) -> Result<(), Error> {
     // is handled rather than killing the process.
     let signal = shutdown_signal().map_err(Error::Signals)?;
     tracing::info!(listen = %addr, "serving");
-    let app = App::new(config, store);
+    let app = App::new(config, store).map_err(|error| Error::Config {
+        source: ConfigError::Invalid {
+            setting: "embedding",
+            message: error.to_string(),
+        },
+    })?;
     let result = http::serve(listener, app.clone(), Box::pin(signal)).await;
     let close = app.store.close().map_err(Error::Database);
     result.map_err(|_| Error::Listen("accept".to_string()))?;

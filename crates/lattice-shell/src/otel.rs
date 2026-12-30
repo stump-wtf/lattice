@@ -489,7 +489,7 @@ fn content_object(attributes: &[KeyValue]) -> serde_json::Map<String, serde_json
 }
 
 /// The spans of one trace, grouped, with the run markers read from them.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
     /// The trace's identifier, decoded.
     pub id: TraceId,

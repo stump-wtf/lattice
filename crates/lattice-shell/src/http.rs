@@ -19,6 +19,12 @@
 //!   constant time, and the writer's name is logged and stored on the run.
 //! @joestump 12/29/2026 - Content-Type selects JSON or protobuf decoding;
 //!   both share the policy and projection, and other media types get 415.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #7: when the embedding
+//!   endpoint is configured, every run just written gets its vector from
+//!   the run's own text. The endpoint's breaker and the client timeout are
+//!   why a failing endpoint keeps the run and the request still answers;
+//!   unconfigured, nothing embeds and no error.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -39,9 +45,11 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
+use crate::embedding::{Embedder, NodeKey, embed_and_store};
 use crate::error::{Code, Error};
 use crate::otel::{self, Trace};
 use crate::store::{Store, Writes};
+use engram::Param;
 
 /// The largest export accepted, so one request cannot grow the process
 /// without bound. Eight MiB covers a batch of a few thousand spans.
@@ -65,12 +73,15 @@ pub struct App {
     /// Cancelled when the server stops.
     pub stop: CancellationToken,
     writers: Arc<[WriterDigest]>,
+    /// The embedding endpoint, when one is configured. Shared by every
+    /// clone, so the breaker counts failures across requests.
+    embedder: Option<Arc<Embedder>>,
 }
 
 impl App {
     /// Builds the app and precomputes one digest per configured writer token.
     // Governing: ADR-0004, REQ-001
-    pub fn new(config: Config, store: Store) -> Self {
+    pub fn new(config: Config, store: Store) -> Result<Self, crate::embedding::EmbedError> {
         let writers = config
             .auth
             .writer_tokens
@@ -81,12 +92,14 @@ impl App {
             })
             .collect::<Vec<_>>()
             .into();
-        Self {
+        let embedder = Embedder::from_config(&config.embedding)?.map(Arc::new);
+        Ok(Self {
             config,
             store,
             stop: CancellationToken::new(),
             writers,
-        }
+            embedder,
+        })
     }
 }
 
@@ -249,7 +262,8 @@ async fn traces(
     let encoding = encoding(&headers)?;
     let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
-    let (traces, writes) = project(app.store.clone(), grouped, &writer).await?;
+    let (traces, writes) =
+        project(app.store.clone(), grouped, &writer, app.embedder.as_deref()).await?;
     Ok(Json(Accepted {
         traces,
         written: writes.written,
@@ -265,16 +279,19 @@ pub async fn project(
     store: Store,
     traces: Vec<Trace>,
     writer: &str,
+    embedder: Option<&Embedder>,
 ) -> Result<(usize, Writes), Error> {
     let n = traces.len();
     let writer_for_write = writer.to_string();
+    let store_for_write = store.clone();
+    let traces_for_write = traces.clone();
     let writes = tokio::time::timeout(
         WRITE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let mut written = 0u64;
             let mut duplicates = 0u64;
-            for trace in &traces {
-                let result = store.write_trace(trace, Some(&writer_for_write))?;
+            for trace in &traces_for_write {
+                let result = store_for_write.write_trace(trace, Some(&writer_for_write))?;
                 written = written.saturating_add(result.written);
                 duplicates = duplicates.saturating_add(result.duplicates);
             }
@@ -288,6 +305,9 @@ pub async fn project(
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(Error::Database)?;
+    if let Some(embedder) = embedder {
+        embed_runs(&store, &traces, embedder).await?;
+    }
     tracing::info!(
         writer = writer,
         traces = n,
@@ -296,6 +316,63 @@ pub async fn project(
         "ingested"
     );
     Ok((n, writes))
+}
+
+/// Puts a vector on every run just written, from the run's own text: what
+/// the fulltext index covers and the vector describes. A failing endpoint
+/// keeps the run without its vector: the breaker and the client timeout are
+/// why the request still answers, and a run without a vector is searchable
+/// by text alone.
+async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Result<(), Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut session = store.session().map_err(Error::Database)?;
+    for trace in traces {
+        let trace_hex = trace
+            .id
+            .bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        let node = NodeKey {
+            label: "Run",
+            key: "trace_id",
+            value: &trace_hex,
+        };
+        let text = run_text(&mut session, &trace_hex)?;
+        match embed_and_store(embedder, &mut session, &node, &text, now).await {
+            Ok(()) => {}
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    trace = %trace_hex,
+                    "the run is kept without a vector"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The run's text as the graph holds it: harness, model, span names and
+/// error type, folded by `write_trace`.
+fn run_text(session: &mut engram::Session, trace_hex: &str) -> Result<String, Error> {
+    let mut rows = session
+        .run(
+            "MATCH (r:Run {trace_id: $trace}) RETURN r.search_text",
+            [("trace", Param::from(trace_hex.to_string()))],
+        )
+        .map_err(Error::Database)?;
+    let mut text = String::new();
+    for row in rows.by_ref() {
+        let row = row.map_err(Error::Database)?;
+        if let Some(value) = row.str(0) {
+            text = value.to_string();
+        }
+    }
+    rows.summary();
+    Ok(text)
 }
 
 /// Serves until `signal` resolves, then drains.

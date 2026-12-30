@@ -32,6 +32,12 @@
 //!   and span counts fold from every span the run holds, in arrival order,
 //!   so a trace split over exports keeps one set of totals and a repeat
 //!   export recomputes the same ones in place.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #7: the startup schema
+//!   carries a vector index over the run's embedding and a BM25 fulltext
+//!   index over its error type and attribute text, and every write folds
+//!   the run's text (`search_text`) beside its other facts, read back so a
+//!   split trace keeps the text of every export.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -41,11 +47,15 @@ use lattice_decision_core::outcome::TaskResult;
 /// The schema, as one statement list run at startup. Constraints are
 /// idempotent (`IF NOT EXISTS`), so a restart on an existing directory is
 /// safe. `Run` is keyed on its trace, so a re-exported trace merges into the
-/// one run rather than making a second one.
+/// one run rather than making a second one. The vector index covers the
+/// embedding `embed_and_store` writes; the fulltext index scores BM25 by
+/// default and covers the error type beside the run's folded text.
 pub const SCHEMA: &str = "
 CREATE CONSTRAINT span_identity IF NOT EXISTS FOR (s:Span) REQUIRE (s.trace_id, s.span_id) IS UNIQUE;
 CREATE CONSTRAINT run_identity IF NOT EXISTS FOR (r:Run) REQUIRE r.trace_id IS UNIQUE;
 CREATE CONSTRAINT evaluation_identity IF NOT EXISTS FOR (e:Evaluation) REQUIRE e.evaluation_id IS UNIQUE;
+CREATE VECTOR INDEX run_embedding IF NOT EXISTS FOR (r:Run) ON r.embedding;
+CREATE FULLTEXT INDEX run_text IF NOT EXISTS FOR (r:Run) ON EACH [r.error_type, r.search_text];
 ";
 
 /// An open database. Clone-cheap: every clone is the same database.
@@ -89,6 +99,14 @@ impl Store {
     pub fn close(&self) -> Result<(), EngramError> {
         self.database.close()?;
         Ok(())
+    }
+
+    /// A session for the caller that drives it. Engram's session hands work
+    /// to the engine threads and blocks the caller for the reply, so the
+    /// receiver drives one on a blocking task; `embed_and_store` drives one
+    /// across its awaits.
+    pub fn session(&self) -> Result<engram::Session, EngramError> {
+        self.database.session()
     }
 
     /// Writes one trace's projection. A span already present is left as it
@@ -267,9 +285,24 @@ impl Store {
         }
         // Tokens, duration and span counts fold from every span the run
         // holds, in arrival order, so a split trace keeps one set of totals.
+        // The run's own facts are read back first, so the folded text keeps
+        // what earlier exports carried.
+        let mut run_model: Option<String> = None;
+        let mut run_harness: Option<String> = None;
+        let mut run_error_type: Option<String> = None;
+        for row in session.run(
+            "MATCH (r:Run {trace_id: $trace}) RETURN r.model, r.harness, r.error_type",
+            [("trace", Param::from(trace_hex.clone()))],
+        )? {
+            let row = row?;
+            run_model = row.str(0).map(str::to_string);
+            run_harness = row.str(1).map(str::to_string);
+            run_error_type = row.str(2).map(str::to_string);
+        }
+        let mut span_names: Vec<String> = Vec::new();
         let mut rows = session.run(
             "MATCH (r:Run {trace_id: $trace})-[:CONTAINS]->(s:Span)
-             RETURN s.tokens, s.tokens_input, s.tokens_output, s.start_ns, s.end_ns, s.kind
+             RETURN s.tokens, s.tokens_input, s.tokens_output, s.start_ns, s.end_ns, s.kind, s.name
              ORDER BY s.ordinal",
             [("trace", Param::from(trace_hex.clone()))],
         )?;
@@ -289,6 +322,9 @@ impl Store {
             if let Some(kind) = row.str(5) {
                 let count = kinds.entry(kind.to_string()).or_insert(0);
                 *count = count.saturating_add(1);
+            }
+            if let Some(name) = row.str(6) {
+                span_names.push(name.to_string());
             }
             if let Some(total) = row.int(0) {
                 tokens_total = tokens_total.saturating_add(total.max(0));
@@ -321,10 +357,28 @@ impl Store {
             }
             serde_json::Value::Object(map).to_string()
         };
+        // The run's text: what the fulltext index covers and the vector
+        // describes — harness, model, the span names in arrival order and
+        // the error type.
+        let search_text = {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(harness) = run_harness {
+                parts.push(harness);
+            }
+            if let Some(model) = run_model {
+                parts.push(model);
+            }
+            parts.extend(span_names);
+            if let Some(error_type) = run_error_type {
+                parts.push(error_type);
+            }
+            parts.join(" ")
+        };
         session.run(
             "MATCH (r:Run {trace_id: $trace})
              SET r.span_count = $span_count,
                  r.span_kinds = $span_kinds,
+                 r.search_text = $search_text,
                  r.duration_ns = $duration_ns,
                  r.tokens_input = $tokens_input,
                  r.tokens_output = $tokens_output,
@@ -333,6 +387,7 @@ impl Store {
                 ("trace", Param::from(trace_hex.clone())),
                 ("span_count", Param::from(span_count)),
                 ("span_kinds", Param::from(span_kinds)),
+                ("search_text", Param::from(search_text)),
                 ("duration_ns", Param::from(duration)),
                 (
                     "tokens_input",
