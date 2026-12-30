@@ -1,4 +1,7 @@
 //! The parsers: no input panics, and what we print we can read.
+//!
+//! @joestump 12/29/2026 - The arbitrary-byte parser property now covers
+//!   both OTLP encodings.
 use lattice_shell::otel;
 use proptest::prelude::*;
 
@@ -6,6 +9,10 @@ proptest! {
     #[test]
     fn no_body_panics(body: Vec<u8>) {
         let _ = otel::decode(&body);
+        let _ = otel::decode_protobuf_with_policy(
+            &body,
+            lattice_shell::config::MessageContent::Keep,
+        );
     }
 
     #[test]
