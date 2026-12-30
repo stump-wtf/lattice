@@ -12,6 +12,8 @@
 //!   token and a deadline. The hand-rolled loop had none of them.
 //! @joestump 12/26/2026 - An oversized body and a panic answer the error
 //!   envelope too. Both fell through to a plain-text default.
+//! @joestump 12/29/2026 - The receiver decodes with the configured message
+//!   content policy instead of an unconditional strip.
 //! @joestump 12/29/2026 - Every route except `/healthz` requires a named
 //!   writer token in `Authorization: Bearer`. Digests are compared in
 //!   constant time, and the writer's name is logged and stored on the run.
@@ -219,7 +221,7 @@ async fn traces(
     Extension(WriterName(writer)): Extension<WriterName>,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<Accepted>, Error> {
-    let decoded = otel::decode(&body?)?;
+    let decoded = otel::decode_with_policy(&body?, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
     let (traces, writes) = project(app.store.clone(), grouped, &writer).await?;
     Ok(Json(Accepted {

@@ -60,6 +60,13 @@ sharing no setting with it. Layered: defaults, then an optional TOML file
 (`--config` or `LATTICE_CONFIG`), then the environment, then flags.
 An empty variable is unset. Unknown keys are refused.
 
+`otel.message_content` (`LATTICE_OTEL__MESSAGE_CONTENT`) is `keep` by default
+or `strip`; an unknown value fails at startup. Credential-like keys and HTTP
+request header prefixes are always emptied. Under `keep`, message-content
+attributes are serialized as JSON on `Span.message_content`; under `strip`
+their values are emptied before projection. Stored content remains until the
+operator deletes the data directory.
+
 `auth.writer_tokens` is a list of named bearer tokens for the trace receiver;
 `LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of
 `{"name":...,"value":...}` objects. Token values are secrets and print as
@@ -76,9 +83,10 @@ on the `ingested` log line and as `Run.writer_name`.
 - `tests/it/main.rs` is one binary with a module per surface: `http`
   (router via `oneshot`, one table per route, writer-token checks), `ingest`
   (database on disk, real socket, header timeout, shutdown, refused request
-  answered before the body is sent), `cli` (the built binary: exit codes,
-  streams, `--help` snapshots, loopback startup rule, captured-output secret
-  checks), `parse` (proptest: no input panics).
+  answered before the body is sent, both content policies and the store
+  property allowlist), `cli` (the built binary: exit codes, streams,
+  `--help` snapshots, loopback startup rule, captured-output secret checks,
+  unknown policy startup failure), `parse` (proptest: no input panics).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on

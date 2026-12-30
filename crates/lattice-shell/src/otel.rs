@@ -28,6 +28,21 @@
 //!   string or an integer only, `error.type` a non-empty string only, and
 //!   a token count may be an integral double.
 //!
+//! @joestump 12/28/2026 - Message content and secrets are dropped in
+//!   `decode`, before any write, from span and resource attributes alike.
+//!   Engram is the record and the graph is a projection (ADR-0001): a prompt,
+//!   a completion or a header is content, and content is never projected.
+//!   The list is `CONTENT_KEYS`; a marker that is itself on the list, such as
+//!   `input`, is no longer read, so a deployment must not name a marker that
+//!   way. The key survives with its value emptied, so a run still shows that
+//!   content was there and is not.
+//!
+//! @joestump 12/29/2026 - The unconditional message strip became a policy.
+//!   Message-content keys default to keep and can be stripped by
+//!   `otel.message_content`; credential-like keys and HTTP header prefixes
+//!   are always emptied. Kept message attributes are serialized as JSON on
+//!   their span, while raw exports still are not stored.
+//!
 //! @joestump-agent 12/28/2026 - A double also reads from a decimal string,
 //!   the other form proto3 JSON allows; one sent that way refused the
 //!   whole export.
@@ -36,7 +51,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer};
 
-use crate::config::Eval as EvalConfig;
+use crate::config::{Eval as EvalConfig, MessageContent};
 use crate::error::Error;
 use lattice_decision_core::outcome::{Observation, SpanId, TaskResult, TraceId};
 
@@ -191,8 +206,9 @@ impl AnyValue {
         self.string_value.clone().or_else(|| self.int_value.clone())
     }
 
-    /// The value as JSON, for an array's elements: `null` when it is empty.
-    fn json(&self) -> serde_json::Value {
+    /// The value as JSON, for an array's elements or a stored message
+    /// attribute: `null` when it is empty.
+    pub(crate) fn json(&self) -> serde_json::Value {
         if let Some(text) = &self.string_value {
             return serde_json::Value::String(text.clone());
         }
@@ -276,9 +292,17 @@ pub struct Export {
     pub spans: Vec<SpanRecord>,
 }
 
-/// Decodes an OTLP/JSON export. A malformed export is an error, never a
-/// panic.
+/// Decodes an OTLP/JSON export with the default keep policy. A malformed
+/// export is an error, never a panic.
 pub fn decode(body: &[u8]) -> Result<Export, Error> {
+    decode_with_policy(body, MessageContent::Keep)
+}
+
+/// Decodes an OTLP/JSON export and applies the configured content policy.
+/// Credential-like keys are always emptied; message-content keys are emptied
+/// only under `strip`.
+// Governing: ADR-0001, REQ-001, REQ-002
+pub fn decode_with_policy(body: &[u8], policy: MessageContent) -> Result<Export, Error> {
     let export: TracesData = serde_json::from_slice(body)
         .map_err(|error| Error::MalformedExport(format!("not OTLP/JSON: {error}")))?;
     let mut spans = Vec::new();
@@ -310,7 +334,110 @@ pub fn decode(body: &[u8]) -> Result<Export, Error> {
             )));
         }
     }
-    Ok(Export { spans })
+    let mut export = Export { spans };
+    apply_content_policy(&mut export, policy);
+    Ok(export)
+}
+
+/// Message-content attribute keys. `gen_ai.*` are the OpenLLM semantic
+/// conventions; the bare names are what agent harnesses put on their spans.
+// Governing: ADR-0001, REQ-002
+pub const MESSAGE_CONTENT_KEYS: [&str; 9] = [
+    "gen_ai.input_messages",
+    "gen_ai.output_messages",
+    "gen_ai.prompt",
+    "gen_ai.completion",
+    "prompt",
+    "completion",
+    "messages",
+    "input",
+    "output",
+];
+
+/// Credential-like attribute keys. These are always emptied, whatever the
+/// message-content policy.
+// Governing: ADR-0001, REQ-001
+pub const SECRET_KEYS: [&str; 3] = ["headers", "authorization", "api_key"];
+
+/// The key prefixes under which HTTP request headers travel.
+const SECRET_KEY_PREFIXES: [&str; 2] = ["http.request.header.", "http.request.headers."];
+
+/// Whether an attribute key holds message content.
+pub fn is_message_content_key(key: &str) -> bool {
+    MESSAGE_CONTENT_KEYS.contains(&key)
+}
+
+/// Whether an attribute key holds a credential-like secret.
+pub fn is_secret_key(key: &str) -> bool {
+    SECRET_KEYS.contains(&key)
+        || SECRET_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// Whether an attribute key is governed by either content rule.
+pub fn is_content_key(key: &str) -> bool {
+    is_message_content_key(key) || is_secret_key(key)
+}
+
+/// Applies the content policy to every span and resource. Secrets are
+/// always emptied. Under `strip`, message-content values are emptied too;
+/// under `keep`, they remain for the store to serialize as JSON. An entry
+/// keeps its key, so a marker or token count on another key is untouched.
+// Governing: ADR-0001, REQ-001, REQ-002
+pub fn apply_content_policy(export: &mut Export, policy: MessageContent) {
+    for span in &mut export.spans {
+        let mut resource = Vec::clone(&span.resource);
+        clear(&mut resource, policy);
+        span.resource = Arc::new(resource);
+        if let Some(attributes) = span.attributes.as_mut() {
+            clear(attributes, policy);
+        }
+    }
+}
+
+/// Empties the values governed by the policy in one attribute list.
+fn clear(attributes: &mut [KeyValue], policy: MessageContent) {
+    for entry in attributes.iter_mut() {
+        if is_secret_key(&entry.key)
+            || (policy == MessageContent::Strip && is_message_content_key(&entry.key))
+        {
+            entry.value = None;
+        }
+    }
+}
+
+/// Serializes the kept message-content attributes on one span as JSON for
+/// later judges. Span and resource attributes are kept apart so a repeated
+/// key cannot overwrite the other. Returns `None` when there is no kept
+/// message value, so a stripped export creates no content property.
+// Governing: ADR-0001, REQ-002, REQ-003
+pub fn message_content(span: &SpanRecord) -> Option<String> {
+    let span_content = content_object(span.attributes.as_deref().unwrap_or_default());
+    let resource_content = content_object(span.resource.as_ref());
+    if span_content.is_empty() && resource_content.is_empty() {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "span": span_content,
+            "resource": resource_content,
+        })
+        .to_string(),
+    )
+}
+
+/// Collects the message-content values that survived the policy.
+fn content_object(attributes: &[KeyValue]) -> serde_json::Map<String, serde_json::Value> {
+    let mut values = serde_json::Map::new();
+    for entry in attributes {
+        if is_message_content_key(&entry.key)
+            && let Some(value) = &entry.value
+        {
+            values.insert(entry.key.clone(), value.json());
+        }
+    }
+    values
 }
 
 /// The spans of one trace, grouped, with the run markers read from them.

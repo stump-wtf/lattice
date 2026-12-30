@@ -118,6 +118,36 @@ outcome (`lattice.eval.task_outcome`, one of `success`, `partial`,
 `failure`). A run with no outcome marker is `unknown`, and `unknown` never
 promotes.
 
+### Message content policy
+
+`otel.message_content` controls message-content attributes. The default is
+`keep`, so `/v1/chat` traces retain the prompts and completions judges need to
+score runs later. `strip` empties those values before projection.
+
+| Value | Message-content keys | Credential-like keys |
+|---|---|---|
+| `keep` (default) | Kept and serialized as JSON on `Span.message_content`, with separate `span` and `resource` objects | Always emptied |
+| `strip` | Emptied before projection; no `message_content` property is created | Always emptied |
+
+Message-content keys are `gen_ai.input_messages`, `gen_ai.output_messages`,
+`gen_ai.prompt`, `gen_ai.completion`, `prompt`, `completion`, `messages`,
+`input`, and `output`. Credential-like keys are `authorization`, `api_key`,
+`headers`, and every `http.request.header.*` or `http.request.headers.*` key;
+no setting turns that rule off. An unknown policy value fails at startup.
+
+```toml
+[otel]
+message_content = "keep"
+```
+
+```sh
+LATTICE_OTEL__MESSAGE_CONTENT=strip
+```
+
+Raw exports are still not stored. Anything stored under `keep` is retained
+until the operator deletes the data directory; changing the policy to `strip`
+affects later exports and does not scrub data already stored.
+
 ## Container image
 
 CI publishes `gitea.stump.rocks/stump.wtf/lattice` for `linux/amd64` from
@@ -148,7 +178,7 @@ Layered, each layer overriding the one before:
    `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`,
    `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
    `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
-   `LATTICE_AUTH__WRITER_TOKENS`.
+   `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_OTEL__MESSAGE_CONTENT`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the

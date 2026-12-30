@@ -596,3 +596,291 @@ fn an_evaluation_is_linked_to_the_spans_it_cites_once() {
         .unwrap();
     assert_eq!(unscored, [["abstained"]], "an abstention is not a zero");
 }
+
+/// @joestump 12/28/2026 - An export posted with every content key, on the
+///   span as a string, an integer and an array, and on the resource as a
+///   string. Each value is unique to its key.
+/// @joestump 12/29/2026 - The same export now covers both policies: kept
+///   message values are stored as JSON, stripped values are absent, and
+///   secrets are absent under either policy.
+fn export_with_content() -> Vec<u8> {
+    use serde_json::json;
+    let text = |key: &str, form: usize| {
+        if otel::is_secret_key(key) {
+            format!("SECRET-{form}-{key}")
+        } else {
+            format!("CONTENT-{form}-{key}")
+        }
+    };
+    let value = |key: &str, form: usize| match form {
+        0 => json!({"stringValue": text(key, form)}),
+        1 => json!({"intValue": format!("9{}{}7", form, key.len())}),
+        _ => json!({"arrayValue": {"values": [
+            {"stringValue": text(key, form)},
+            {"intValue": "9191919191919191919"},
+        ]}}),
+    };
+    let mut spans = Vec::new();
+    for form in 0..3 {
+        let mut attributes: Vec<serde_json::Value> = policy_keys()
+            .iter()
+            .map(|key| json!({"key": key, "value": value(key, form)}))
+            .collect();
+        if form == 0 {
+            attributes.push(json!({
+                "key": "lattice.eval.task_outcome",
+                "value": {"stringValue": "success"},
+            }));
+        }
+        spans.push(json!({
+            "traceId": "0102030405060708090a0b0c0d0e0f10",
+            "spanId": format!("{form:016x}"),
+            "parentSpanId": "ffffffffffffffff",
+            "name": "agent.turn",
+            "attributes": attributes,
+        }));
+    }
+    let mut resource: Vec<serde_json::Value> = policy_keys()
+        .iter()
+        .map(|key| json!({"key": key, "value": {"stringValue": text(key, 9)}}))
+        .collect();
+    resource.push(json!({"key": "service.name", "value": {"stringValue": "crush"}}));
+    json!({"resourceSpans": [{
+        "resource": {"attributes": resource},
+        "scopeSpans": [{"spans": spans}],
+    }]})
+    .to_string()
+    .into_bytes()
+}
+
+fn policy_keys() -> Vec<&'static str> {
+    otel::MESSAGE_CONTENT_KEYS
+        .iter()
+        .copied()
+        .chain(otel::SECRET_KEYS.iter().copied())
+        .chain([
+            "http.request.header.authorization",
+            "http.request.headers.cookie",
+        ])
+        .collect()
+}
+
+fn secret_keys() -> Vec<&'static str> {
+    otel::SECRET_KEYS
+        .iter()
+        .copied()
+        .chain([
+            "http.request.header.authorization",
+            "http.request.headers.cookie",
+        ])
+        .collect()
+}
+
+async fn post_export(app: lattice_shell::http::App) -> (StatusCode, Store) {
+    let store = app.store.clone();
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN))
+        .body(axum::body::Body::from(export_with_content()))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    (response.status(), store)
+}
+
+#[tokio::test]
+async fn keep_stores_message_content_as_json_and_still_strips_secrets() {
+    for key in otel::MESSAGE_CONTENT_KEYS {
+        assert!(
+            otel::is_message_content_key(key),
+            "{key} is message content"
+        );
+        assert!(!otel::is_secret_key(key), "{key} is not a secret");
+    }
+    for key in secret_keys() {
+        assert!(otel::is_secret_key(key), "{key} is a secret");
+        assert!(
+            !otel::is_message_content_key(key),
+            "{key} is not message content"
+        );
+    }
+    for kept in [
+        "service.name",
+        "lattice.eval.agent",
+        "http.request.method",
+        "output.tokens",
+    ] {
+        assert!(!otel::is_content_key(kept), "{kept} is not governed");
+    }
+
+    let decoded = otel::decode(&export_with_content()).unwrap();
+    for span in &decoded.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if otel::is_secret_key(&entry.key) {
+                assert!(entry.value.is_none(), "{} kept a secret", entry.key);
+            } else if otel::is_message_content_key(&entry.key) {
+                assert!(entry.value.is_some(), "{} lost message content", entry.key);
+            }
+        }
+    }
+
+    let (status, store) = post_export(super::common::app()).await;
+    assert_eq!(status, StatusCode::OK);
+    let spans = store
+        .query("MATCH (s:Span) RETURN s.span_id, s.message_content ORDER BY s.span_id")
+        .unwrap();
+    assert_eq!(spans.len(), 3);
+    for (form, row) in spans.iter().enumerate() {
+        let content: serde_json::Value = serde_json::from_str(&row[1]).unwrap();
+        for key in otel::MESSAGE_CONTENT_KEYS {
+            let want = match form {
+                0 => serde_json::json!(format!("CONTENT-0-{key}")),
+                1 => serde_json::json!(format!("9{}{}7", form, key.len()).parse::<i64>().unwrap()),
+                _ => serde_json::json!([format!("CONTENT-2-{key}"), 9191919191919191919i64,]),
+            };
+            assert_eq!(content["span"][key], want, "{key} on span {form}");
+            assert_eq!(
+                content["resource"][key],
+                serde_json::json!(format!("CONTENT-9-{key}")),
+                "{key} on the resource"
+            );
+        }
+    }
+    for (label, count) in [("Span", 3), ("Run", 1)] {
+        let rows = store.query(&format!("MATCH (n:{label}) RETURN n")).unwrap();
+        assert_eq!(rows.len(), count, "the {label}s written");
+        for row in &rows {
+            for cell in row {
+                assert!(!cell.contains("SECRET-"), "{label} carries a secret");
+                assert!(
+                    !cell.contains("9191919191919191919") || label == "Span",
+                    "{label} carries a secret array"
+                );
+            }
+        }
+    }
+    let runs = store
+        .query("MATCH (r:Run) RETURN r.trace_id, r.task_outcome, count { (r)-[:CONTAINS]->() }")
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(runs[0][0], "0102030405060708090a0b0c0d0e0f10");
+    assert_eq!(runs[0][1], "success", "the marker beside content survives");
+    assert_eq!(runs[0][2], "3");
+}
+
+#[tokio::test]
+async fn strip_empties_message_values_and_secrets_are_always_emptied() {
+    let decoded = otel::decode_with_policy(
+        &export_with_content(),
+        lattice_shell::config::MessageContent::Strip,
+    )
+    .unwrap();
+    for span in &decoded.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if otel::is_content_key(&entry.key) {
+                assert!(entry.value.is_none(), "{} kept a value", entry.key);
+            }
+        }
+    }
+
+    let (status, store) = post_export(super::common::app_with_message_content(
+        lattice_shell::config::MessageContent::Strip,
+    ))
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let absent = store
+        .query("MATCH (s:Span) WHERE s.message_content IS NULL RETURN count(s)")
+        .unwrap();
+    assert_eq!(absent, [["3"]], "stripped spans carry no content property");
+    for label in ["Span", "Run"] {
+        let rows = store.query(&format!("MATCH (n:{label}) RETURN n")).unwrap();
+        for row in &rows {
+            for cell in row {
+                assert!(!cell.contains("SECRET-"), "{label} carries a secret");
+                assert!(
+                    !cell.contains("CONTENT-"),
+                    "{label} carries message content"
+                );
+                assert!(
+                    !cell.contains("9191919191919191919"),
+                    "{label} carries an array"
+                );
+            }
+        }
+    }
+    let runs = store
+        .query("MATCH (r:Run) RETURN r.task_outcome, count { (r)-[:CONTAINS]->() }")
+        .unwrap();
+    assert_eq!(runs, [["success", "3"]], "markers survive the strip");
+}
+
+#[test]
+fn secrets_are_emptied_even_with_keep() {
+    let decoded = otel::decode_with_policy(
+        &export_with_content(),
+        lattice_shell::config::MessageContent::Keep,
+    )
+    .unwrap();
+    for span in &decoded.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if otel::is_secret_key(&entry.key) {
+                assert!(
+                    entry.value.is_none(),
+                    "{} kept a secret under keep",
+                    entry.key
+                );
+            }
+        }
+    }
+}
+
+/// The keys of the nodes one export writes, exactly. The export carries kept
+/// message content and no token count, so `message_content` is present and
+/// `tokens` is absent: the tightest allowlist for a content-carrying span.
+#[test]
+fn every_property_the_store_writes_is_on_the_allowlist() {
+    let dir = temp_dir("allowlist");
+    let store = Store::open(Some(&dir)).unwrap();
+    let decoded = otel::decode(&export_with_content()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    store.write_trace(&traces[0], Some("test-writer")).unwrap();
+    let keys = |label: &'static str| {
+        let rows = store
+            .query(&format!(
+                "MATCH (n:{label}) UNWIND keys(n) AS k RETURN DISTINCT k ORDER BY k"
+            ))
+            .unwrap();
+        rows.iter()
+            .map(|row| row[0].clone())
+            .collect::<Vec<String>>()
+    };
+    let span_keys = keys("Span");
+    let run_keys = keys("Run");
+    store.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        span_keys,
+        [
+            "end_ns",
+            "message_content",
+            "name",
+            "ordinal",
+            "parent_span_id",
+            "span_id",
+            "start_ns",
+            "telemetry_error",
+            "trace_id",
+        ]
+    );
+    assert_eq!(
+        run_keys,
+        [
+            "created_at",
+            "task_outcome",
+            "telemetry_error",
+            "trace_id",
+            "writer_name",
+        ]
+    );
+}

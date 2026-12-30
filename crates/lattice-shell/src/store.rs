@@ -20,6 +20,9 @@
 //!   names; without it no `CITES` edge was ever written. Absent tokens and an
 //!   abstaining judge's score are absent, not zero.
 //!
+//! @joestump 12/29/2026 - Kept message attributes are serialized as JSON on
+//!   their span for later judges. Stripped values create no content property,
+//!   and stored content remains until the operator deletes the data directory.
 //! @joestump 12/29/2026 - A run records the name of the writer that most
 //!   recently sent an export for it. The token value never reaches the store.
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -90,7 +93,8 @@ impl Store {
     /// core proves that the flag over a split run is the flag over either
     /// part (`lemma_error_flag_composes`).
     ///
-    /// Governing: ADR-0002, REQ-001; ADR-0004, REQ-003.
+    /// Governing: ADR-0002, REQ-001; ADR-0001, REQ-002, REQ-003;
+    /// ADR-0004, REQ-003.
     pub fn write_trace(
         &self,
         trace: &super::otel::Trace,
@@ -171,6 +175,7 @@ impl Store {
                 continue;
             };
             let tokens = super::otel::tokens(span).and_then(|count| i64::try_from(count).ok());
+            let message_content = super::otel::message_content(span);
             let statement = session.run(
                 "MATCH (r:Run {trace_id: $trace})
                  MERGE (s:Span {trace_id: $trace, span_id: $span})
@@ -180,6 +185,7 @@ impl Store {
                                s.telemetry_error = $error,
                                s.parent_span_id = $parent,
                                s.tokens = $tokens,
+                               s.message_content = $message_content,
                                s.ordinal = $ordinal
                  MERGE (r)-[:CONTAINS]->(s)",
                 [
@@ -197,6 +203,7 @@ impl Store {
                     ("error", Param::from(super::otel::telemetry_error(span))),
                     ("parent", Param::from(span.parent_span_id.clone())),
                     ("tokens", Param::from(tokens)),
+                    ("message_content", Param::from(message_content)),
                     ("ordinal", Param::from(ordinal)),
                 ],
             )?;
