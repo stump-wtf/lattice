@@ -107,10 +107,11 @@ value = "replace-with-another-secret"
 LATTICE_AUTH__WRITER_TOKENS='[{"name":"crush","value":"replace-with-a-secret"}]'
 ```
 
-Zero, one, or many tokens are valid configuration. The name is attribution,
-not a role: any valid token may write traces. Accepted exports log the writer
-name and store it as `Run.writer_name`. Token values are never logged or
-printed.
+Zero, one, or many tokens are valid configuration. Each token needs a
+non-empty name and value, and names and values must be unique; a duplicate is
+refused at startup without echoing the value. The name is attribution, not a
+role: any valid token may write traces. Accepted exports log the writer name
+and store it as `Run.writer_name`. Token values are never logged or printed.
 
 A run is marked with three attributes, all configurable: the agent
 (`lattice.eval.agent`), the run (`lattice.eval.run_id`) and the task

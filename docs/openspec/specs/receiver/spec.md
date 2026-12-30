@@ -5,10 +5,12 @@
 ### REQ-001: Trace writes require a named writer token
 
 The system SHALL require `Authorization: Bearer <token>` on every route except
-`/healthz`, matching one of the configured `auth.writer_tokens` values. A
-missing or wrong token SHALL receive `401` with the JSON error envelope before
-the body is read, and nothing SHALL be stored. Token comparison SHALL use
-fixed-size SHA-256 digests compared in constant time.
+`/healthz`, matching one of the configured `auth.writer_tokens` values. Each
+configured token SHALL have a non-empty name and value, and names and values
+SHALL be unique; a duplicate SHALL be refused at configuration load without
+echoing the value. A missing or wrong token SHALL receive `401` with the JSON
+error envelope before the body is read, and nothing SHALL be stored. Token
+comparison SHALL use fixed-size SHA-256 digests compared in constant time.
 
 #### Scenario: a missing token
 

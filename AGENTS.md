@@ -69,9 +69,11 @@ operator deletes the data directory.
 
 `auth.writer_tokens` is a list of named bearer tokens for the trace receiver;
 `LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of
-`{"name":...,"value":...}` objects. Token values are secrets and print as
-`"***"`. With no token configured, `serve` refuses a non-loopback listen
-address at startup; `check-config` still accepts that configuration.
+`{"name":...,"value":...}` objects. Each token needs a non-empty name and
+value, and names and values must be unique; a duplicate is refused at startup
+without echoing the value. Token values are secrets and print as `"***"`. With
+no token configured, `serve` refuses a non-loopback listen address at startup;
+`check-config` still accepts that configuration.
 
 Every route except `/healthz` requires `Authorization: Bearer <token>`
 matching a configured writer token. A missing or wrong token is refused with
