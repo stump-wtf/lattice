@@ -15,6 +15,9 @@
 //!   quotes, was printed in the parse error.
 //! @joestump 12/29/2026 - Added `otel.message_content`, whose keep or strip
 //!   policy controls message attributes and defaults to keep.
+//! @joestump 12/29/2026 - Added named writer tokens for the trace receiver.
+//!   The values are secrets: Debug, TOML output and errors show a placeholder.
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +39,46 @@ pub struct Config {
     pub embedding: Embedding,
     /// OTLP ingestion settings.
     pub otel: Otel,
+    /// Who may write traces.
+    pub auth: Auth,
+}
+
+/// Named bearer tokens for the trace receiver. An empty list is valid on a
+/// loopback listen address; the server refuses a non-loopback address without
+/// at least one token.
+// Governing: ADR-0004, REQ-001, REQ-002
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Auth {
+    /// Writer tokens, each with a name and a secret value.
+    pub writer_tokens: Vec<WriterToken>,
+}
+
+/// One writer token. The name is attribution, not a role: any valid token may
+/// write traces. The value is never printed.
+// Governing: ADR-0004, REQ-001, REQ-003
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WriterToken {
+    /// The name logged and stored for an accepted export.
+    pub name: String,
+    /// The bearer token clients present. Never printed.
+    #[serde(serialize_with = "redact_value")]
+    pub value: String,
+}
+
+impl std::fmt::Debug for WriterToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WriterToken")
+            .field("name", &self.name)
+            .field("value", &"***")
+            .finish()
+    }
+}
+
+/// Writes a placeholder for a token value, never the value.
+fn redact_value<S: serde::Serializer>(_value: &String, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str("***")
 }
 
 /// OTLP ingestion settings.
@@ -145,6 +188,7 @@ impl Default for Config {
             eval: Eval::default(),
             embedding: Embedding::default(),
             otel: Otel::default(),
+            auth: Auth::default(),
         }
     }
 }
@@ -215,7 +259,44 @@ impl Config {
         if let Some(value) = pick(&env, "OTEL__MESSAGE_CONTENT")? {
             config.otel.message_content = value;
         }
+        if let Some(value) = pick::<String>(&env, "AUTH__WRITER_TOKENS")? {
+            config.auth.writer_tokens =
+                serde_json::from_str(&value).map_err(|_| Error::Config {
+                    source: ConfigError::Variable {
+                        name: format!("{ENV_PREFIX}AUTH__WRITER_TOKENS"),
+                        message: "expected a JSON array of objects with string name and value"
+                            .to_string(),
+                    },
+                })?;
+        }
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Refuses writer tokens that cannot be used. The message names the
+    /// setting and the entry's position, never a name or value that may be
+    /// secret.
+    // Governing: ADR-0004, REQ-001
+    fn validate(&self) -> Result<(), Error> {
+        let mut names = HashSet::new();
+        let mut values = HashSet::new();
+        for (index, token) in self.auth.writer_tokens.iter().enumerate() {
+            if token.name.trim().is_empty()
+                || token.value.trim().is_empty()
+                || !names.insert(token.name.as_str())
+                || !values.insert(token.value.as_str())
+            {
+                return Err(Error::Config {
+                    source: ConfigError::Invalid {
+                        setting: "auth.writer_tokens",
+                        message: format!(
+                            "writer {index} needs a non-empty name and value, and names and values must be unique"
+                        ),
+                    },
+                });
+            }
+        }
+        Ok(())
     }
 
     fn from_file(path: &PathBuf) -> Result<Self, Error> {
@@ -383,6 +464,76 @@ mod tests {
     }
 
     #[test]
+    fn zero_one_and_many_writer_tokens_are_valid() {
+        let zero = Config::resolve(None, no_env).unwrap();
+        assert!(zero.auth.writer_tokens.is_empty());
+
+        let one = |name: &str| match name {
+            "LATTICE_AUTH__WRITER_TOKENS" => {
+                Some(r#"[{"name":"alpha","value":"raw-alpha"}]"#.to_string())
+            }
+            _ => None,
+        };
+        let config = Config::resolve(None, one).unwrap();
+        assert_eq!(config.auth.writer_tokens.len(), 1);
+        assert_eq!(config.auth.writer_tokens[0].name, "alpha");
+        assert_eq!(config.auth.writer_tokens[0].value, "raw-alpha");
+
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-writers-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("writers.toml");
+        std::fs::write(
+            &path,
+            "[[auth.writer_tokens]]\nname = \"alpha\"\nvalue = \"raw-alpha\"\n\n[[auth.writer_tokens]]\nname = \"beta\"\nvalue = \"raw-beta\"\n",
+        )
+        .unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.auth.writer_tokens.len(), 2);
+        assert_eq!(config.auth.writer_tokens[1].name, "beta");
+    }
+
+    #[test]
+    fn writer_token_values_are_never_printed_or_echoed_in_errors() {
+        let config = Config {
+            auth: Auth {
+                writer_tokens: vec![WriterToken {
+                    name: "alpha".to_string(),
+                    value: "raw-secret-token".to_string(),
+                }],
+            },
+            ..Config::default()
+        };
+        let debug = format!("{config:?}");
+        let toml = toml::to_string(&config).unwrap();
+        assert!(!debug.contains("raw-secret-token"), "{debug}");
+        assert!(!toml.contains("raw-secret-token"), "{toml}");
+        assert!(toml.contains("***"), "{toml}");
+
+        let bad_env = |name: &str| match name {
+            "LATTICE_AUTH__WRITER_TOKENS" => Some("raw-secret-token".to_string()),
+            _ => None,
+        };
+        let error = Config::resolve(None, bad_env).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("raw-secret-token"), "{text}");
+
+        let duplicate = |name: &str| {
+            match name {
+            "LATTICE_AUTH__WRITER_TOKENS" => Some(
+                r#"[{"name":"alpha","value":"raw-secret-one"},{"name":"alpha","value":"raw-secret-two"}]"#
+                    .to_string(),
+            ),
+            _ => None,
+        }
+        };
+        let error = Config::resolve(None, duplicate).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(!text.contains("raw-secret-one"), "{text}");
+        assert!(!text.contains("raw-secret-two"), "{text}");
+    }
+
+    #[test]
     fn message_content_defaults_to_keep_and_accepts_both_values() {
         let config = Config::resolve(None, no_env).unwrap();
         assert_eq!(config.otel.message_content, MessageContent::Keep);
@@ -423,6 +574,23 @@ mod tests {
         assert!(matches!(error, Error::Config { .. }));
         assert!(!text.contains("secret-bananas"), "{text}");
         assert!(text.contains("expected keep or strip"), "{text}");
+    }
+
+    #[test]
+    fn duplicate_writer_values_are_refused_without_echoing_them() {
+        let duplicate = |name: &str| {
+            match name {
+            "LATTICE_AUTH__WRITER_TOKENS" => Some(
+                r#"[{"name":"alpha","value":"raw-shared-secret"},{"name":"beta","value":"raw-shared-secret"}]"#
+                    .to_string(),
+            ),
+            _ => None,
+        }
+        };
+        let error = Config::resolve(None, duplicate).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(matches!(error, Error::Config { .. }), "{text}");
+        assert!(!text.contains("raw-shared-secret"), "{text}");
     }
 
     #[test]

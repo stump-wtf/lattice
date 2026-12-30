@@ -23,6 +23,8 @@
 //! @joestump 12/29/2026 - Kept message attributes are serialized as JSON on
 //!   their span for later judges. Stripped values create no content property,
 //!   and stored content remains until the operator deletes the data directory.
+//! @joestump 12/29/2026 - A run records the name of the writer that most
+//!   recently sent an export for it. The token value never reaches the store.
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use engram::{Database, Error as EngramError, Options, Param};
@@ -91,8 +93,13 @@ impl Store {
     /// core proves that the flag over a split run is the flag over either
     /// part (`lemma_error_flag_composes`).
     ///
-    /// Governing: ADR-0002, REQ-001; ADR-0001, REQ-002, REQ-003.
-    pub fn write_trace(&self, trace: &super::otel::Trace) -> Result<Writes, EngramError> {
+    /// Governing: ADR-0002, REQ-001; ADR-0001, REQ-002, REQ-003;
+    /// ADR-0004, REQ-003.
+    pub fn write_trace(
+        &self,
+        trace: &super::otel::Trace,
+        writer: Option<&str>,
+    ) -> Result<Writes, EngramError> {
         let _writing = self.writing();
         let mut session = self.database.session()?;
         let trace_hex = hex(&trace.id.bytes);
@@ -108,6 +115,15 @@ impl Store {
             [("trace", Param::from(trace_hex.clone()))],
         )?;
         written = written.saturating_add(run_result.summary().counters.nodes_created);
+        if let Some(writer) = writer {
+            session.run(
+                "MATCH (r:Run {trace_id: $trace}) SET r.writer_name = $writer",
+                [
+                    ("trace", Param::from(trace_hex.clone())),
+                    ("writer", Param::from(writer.to_string())),
+                ],
+            )?;
+        }
         if let Some(agent) = &trace.agent {
             let agent_result = session.run(
                 "MATCH (r:Run {trace_id: $trace})
@@ -383,7 +399,7 @@ mod tests {
         let decoded = crate::otel::decode(body).unwrap();
         let traces = crate::otel::group(&decoded, &config);
         assert_eq!(traces.len(), 1);
-        let first = store.write_trace(&traces[0]).unwrap();
+        let first = store.write_trace(&traces[0], None).unwrap();
         assert_eq!(
             first,
             Writes {
@@ -391,7 +407,7 @@ mod tests {
                 duplicates: 0
             }
         );
-        let second = store.write_trace(&traces[0]).unwrap();
+        let second = store.write_trace(&traces[0], None).unwrap();
         assert_eq!(second.written, 0);
         assert_eq!(second.duplicates, 2);
         store.close().unwrap();

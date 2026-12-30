@@ -181,7 +181,8 @@ async fn post(
     content_type: Option<&str>,
     body: Vec<u8>,
 ) -> (StatusCode, JsonValue) {
-    let mut request = Request::post("/v1/traces");
+    let mut request = Request::post("/v1/traces")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN));
     if let Some(content_type) = content_type {
         request = request.header("content-type", content_type);
     }

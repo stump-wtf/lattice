@@ -8,6 +8,7 @@
 //! @joestump-agent 12/26/2026 - Added `code()` as a fieldless contract and
 //!   `Code::status()` beside `Code::exit()`, so the server and the CLI
 //!   cannot drift.
+//! @joestump 12/29/2026 - Added the unauthorized code for the trace receiver.
 //! @joestump 12/29/2026 - Added the unsupported media type refusal for
 //!   OTLP encodings the trace receiver cannot decode.
 use std::path::PathBuf;
@@ -21,6 +22,8 @@ use thiserror::Error;
 pub enum Code {
     /// Configuration could not be read or parsed.
     Config,
+    /// A request did not present a valid writer token.
+    Unauthorized,
     /// The Engram database refused or failed.
     Database,
     /// A request body was not a well-formed OTLP export.
@@ -47,6 +50,7 @@ impl Code {
     pub fn message(self) -> &'static str {
         match self {
             Code::Config => "invalid configuration",
+            Code::Unauthorized => "a valid writer token is required",
             Code::Database => "database unavailable",
             Code::MalformedExport => "the export was not valid OTLP",
             Code::InvalidEvaluation => "the evaluation was invalid",
@@ -63,6 +67,7 @@ impl Code {
     pub fn status(self) -> u16 {
         match self {
             Code::Config => 500,
+            Code::Unauthorized => 401,
             Code::Database => 503,
             Code::MalformedExport => 400,
             Code::InvalidEvaluation => 400,
@@ -79,6 +84,7 @@ impl Code {
     pub fn exit(self) -> i32 {
         match self {
             Code::Config => 2,
+            Code::Unauthorized => 3,
             Code::Database => 1,
             Code::MalformedExport => 2,
             Code::InvalidEvaluation => 2,
@@ -102,6 +108,9 @@ pub enum Error {
         #[from]
         source: ConfigError,
     },
+    /// A request did not present a valid writer token.
+    #[error("a valid writer token is required")]
+    Unauthorized,
     /// The Engram database refused or failed.
     #[error("database: {0}")]
     Database(#[from] engram::Error),
@@ -145,6 +154,7 @@ impl Error {
     pub fn code(&self) -> Code {
         match self {
             Error::Config { .. } => Code::Config,
+            Error::Unauthorized => Code::Unauthorized,
             Error::Database(_) => Code::Database,
             Error::MalformedExport(_) => Code::MalformedExport,
             Error::InvalidEvaluation(_) => Code::InvalidEvaluation,
@@ -182,6 +192,12 @@ pub enum ConfigError {
     /// An environment variable did not parse.
     #[error("{name}: {message}")]
     Variable { name: String, message: String },
+    /// A setting parsed but cannot be used. The message carries no secret.
+    #[error("{setting}: {message}")]
+    Invalid {
+        setting: &'static str,
+        message: String,
+    },
 }
 
 impl Code {
@@ -189,6 +205,7 @@ impl Code {
     pub fn name(self) -> &'static str {
         match self {
             Code::Config => "config",
+            Code::Unauthorized => "unauthorized",
             Code::Database => "database",
             Code::MalformedExport => "malformed_export",
             Code::InvalidEvaluation => "invalid_evaluation",

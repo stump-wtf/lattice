@@ -14,19 +14,26 @@
 //!   envelope too. Both fell through to a plain-text default.
 //! @joestump 12/29/2026 - The receiver decodes with the configured message
 //!   content policy instead of an unconditional strip.
+//! @joestump 12/29/2026 - Every route except `/healthz` requires a named
+//!   writer token in `Authorization: Bearer`. Digests are compared in
+//!   constant time, and the writer's name is logged and stored on the run.
 //! @joestump 12/29/2026 - Content-Type selects JSON or protobuf decoding;
 //!   both share the policy and projection, and other media types get 415.
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, State};
-use axum::http::{HeaderMap, StatusCode, header::CONTENT_TYPE};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Request, State};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json as AxumJson, Router};
 use serde::Serialize;
-use std::pin::Pin;
-
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
@@ -57,6 +64,85 @@ pub struct App {
     pub store: Store,
     /// Cancelled when the server stops.
     pub stop: CancellationToken,
+    writers: Arc<[WriterDigest]>,
+}
+
+impl App {
+    /// Builds the app and precomputes one digest per configured writer token.
+    // Governing: ADR-0004, REQ-001
+    pub fn new(config: Config, store: Store) -> Self {
+        let writers = config
+            .auth
+            .writer_tokens
+            .iter()
+            .map(|token| WriterDigest {
+                name: token.name.clone(),
+                digest: digest(&token.value),
+            })
+            .collect::<Vec<_>>()
+            .into();
+        Self {
+            config,
+            store,
+            stop: CancellationToken::new(),
+            writers,
+        }
+    }
+}
+
+/// One configured token, reduced to its name and a fixed-size digest.
+struct WriterDigest {
+    name: String,
+    digest: [u8; 32],
+}
+
+/// The authenticated writer's name, inserted by the middleware.
+#[derive(Clone)]
+struct WriterName(String);
+
+/// SHA-256 makes every comparison fixed-size, so a wrong token reveals no
+/// information about the configured token's length.
+fn digest(value: &str) -> [u8; 32] {
+    let hash = Sha256::digest(value.as_bytes());
+    let mut bytes = [0u8; 32];
+    bytes.copy_from_slice(&hash);
+    bytes
+}
+
+/// Returns the matching writer's name, comparing fixed-size digests in
+/// constant time.
+// Governing: ADR-0004, REQ-001
+fn writer_name(writers: &[WriterDigest], header: Option<&HeaderValue>) -> Option<String> {
+    let value = header?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return None;
+    }
+    let presented = digest(token);
+    let mut matched = None;
+    for writer in writers {
+        if bool::from(writer.digest.ct_eq(&presented)) {
+            matched = Some(writer.name.clone());
+        }
+    }
+    matched
+}
+
+/// Requires a writer token before routing or reading a body. `/healthz` is
+/// public for liveness probes.
+// Governing: ADR-0004, REQ-001, REQ-003
+async fn authenticate(
+    State(app): State<App>,
+    mut request: Request,
+    next: Next,
+) -> Result<Response, Error> {
+    if request.uri().path() == "/healthz" {
+        return Ok(next.run(request).await);
+    }
+    let name = writer_name(&app.writers, request.headers().get(AUTHORIZATION))
+        .ok_or(Error::Unauthorized)?;
+    request.extensions_mut().insert(WriterName(name));
+    Ok(next.run(request).await)
 }
 
 /// axum's own `Json` answers a bad body with plain text and a status of
@@ -85,11 +171,17 @@ impl IntoResponse for Error {
         let body = serde_json::json!({
             "error": {"code": code.name(), "message": code.message(), "violations": []}
         });
-        (
+        let mut response = (
             StatusCode::from_u16(code.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             AxumJson(body),
         )
-            .into_response()
+            .into_response();
+        if code == Code::Unauthorized {
+            response
+                .headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
     }
 }
 
@@ -108,6 +200,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/traces", post(traces))
         .route("/healthz", axum::routing::get(|| async { "ok" }))
         .fallback(|| async { Err::<(), _>(Error::NoRoute) })
+        .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(tower_http::timeout::TimeoutLayer::with_status_code(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -149,13 +242,14 @@ fn encoding(headers: &HeaderMap) -> Result<otel::Encoding, Error> {
 // Governing: ADR-0001, REQ-004
 async fn traces(
     State(app): State<App>,
+    Extension(WriterName(writer)): Extension<WriterName>,
     headers: HeaderMap,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<Accepted>, Error> {
     let encoding = encoding(&headers)?;
     let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
-    let (traces, writes) = project(app.store.clone(), grouped).await?;
+    let (traces, writes) = project(app.store.clone(), grouped, &writer).await?;
     Ok(Json(Accepted {
         traces,
         written: writes.written,
@@ -166,15 +260,21 @@ async fn traces(
 /// Projects traces into the graph on a blocking task, because Engram's
 /// session hands work to its engine threads and blocks the caller for the
 /// reply. Every wait has a limit.
-pub async fn project(store: Store, traces: Vec<Trace>) -> Result<(usize, Writes), Error> {
+// Governing: ADR-0004, REQ-003
+pub async fn project(
+    store: Store,
+    traces: Vec<Trace>,
+    writer: &str,
+) -> Result<(usize, Writes), Error> {
     let n = traces.len();
+    let writer_for_write = writer.to_string();
     let writes = tokio::time::timeout(
         WRITE_TIMEOUT,
         tokio::task::spawn_blocking(move || {
             let mut written = 0u64;
             let mut duplicates = 0u64;
             for trace in &traces {
-                let result = store.write_trace(trace)?;
+                let result = store.write_trace(trace, Some(&writer_for_write))?;
                 written = written.saturating_add(result.written);
                 duplicates = duplicates.saturating_add(result.duplicates);
             }
@@ -189,6 +289,7 @@ pub async fn project(store: Store, traces: Vec<Trace>) -> Result<(usize, Writes)
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(Error::Database)?;
     tracing::info!(
+        writer = writer,
         traces = n,
         written = writes.written,
         duplicates = writes.duplicates,

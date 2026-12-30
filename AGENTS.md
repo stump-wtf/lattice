@@ -77,15 +77,29 @@ attributes are serialized as JSON on `Span.message_content`; under `strip`
 their values are emptied before projection. Stored content remains until the
 operator deletes the data directory.
 
+`auth.writer_tokens` is a list of named bearer tokens for the trace receiver;
+`LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of
+`{"name":...,"value":...}` objects. Each token needs a non-empty name and
+value, and names and values must be unique; a duplicate is refused at startup
+without echoing the value. Token values are secrets and print as `"***"`. With
+no token configured, `serve` refuses a non-loopback listen address at startup;
+`check-config` still accepts that configuration.
+
+Every route except `/healthz` requires `Authorization: Bearer <token>`
+matching a configured writer token. A missing or wrong token is refused with
+`401` before the body is read. Accepted exports are attributed by token name
+on the `ingested` log line and as `Run.writer_name`.
+
 ## Tests
 
 - `tests/it/main.rs` is one binary with a module per surface: `http`
-  (router via `oneshot`, one table per route), `ingest` (database on disk,
-  real socket, header timeout, shutdown, both content policies and the store
+  (router via `oneshot`, one table per route, writer-token checks), `ingest`
+  (database on disk, real socket, header timeout, shutdown, refused request
+  answered before the body is sent, both content policies and the store
   property allowlist), `protobuf` (JSON/protobuf parity, policy and refusals),
   `cli` (the built binary: exit codes, streams,
-  `--help` snapshots, unknown policy startup failure), `parse` (proptest: no
-  input panics).
+  `--help` snapshots, loopback startup rule, captured-output secret checks,
+  unknown policy startup failure), `parse` (proptest: no input panics).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on

@@ -1,4 +1,7 @@
 //! The built binary: exit codes, stdout, stderr, and the help text.
+//!
+//! @joestump 12/29/2026 - Added writer-token configuration checks, the
+//!   loopback startup rule, and a captured-output secret test.
 use std::process::{Command, Output};
 
 /// The binary cargo built, with none of the developer's own settings.
@@ -40,6 +43,13 @@ static EXIT_CODES: &[(&str, &[&str], i32, &str, &str)] = &[
         2,
         "",
         "--data-dir",
+    ),
+    (
+        "a non-loopback listen without a token",
+        &["serve", "--listen", "0.0.0.0:0"],
+        2,
+        "",
+        "writer token",
     ),
 ];
 
@@ -111,6 +121,161 @@ fn an_environment_variable_reaches_check_config() {
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("127.0.0.1:9"), "{stdout}");
+}
+
+#[test]
+fn check_config_hides_every_writer_token() {
+    let tokens =
+        r#"[{"name":"alpha","value":"raw-alpha-token"},{"name":"beta","value":"raw-beta-token"}]"#;
+    let out = lattice(&["check-config"])
+        .env("LATTICE_AUTH__WRITER_TOKENS", tokens)
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("raw-alpha-token"), "{stdout}");
+    assert!(!stdout.contains("raw-beta-token"), "{stdout}");
+    let parsed: toml::Value =
+        toml::from_str(&stdout).unwrap_or_else(|e| panic!("not TOML: {e}: {stdout}"));
+    let tokens = parsed["auth"]["writer_tokens"].as_array().unwrap();
+    assert_eq!(tokens.len(), 2, "{stdout}");
+    assert_eq!(tokens[0]["name"].as_str(), Some("alpha"));
+    assert_eq!(tokens[0]["value"].as_str(), Some("***"));
+    assert_eq!(tokens[1]["name"].as_str(), Some("beta"));
+    assert_eq!(tokens[1]["value"].as_str(), Some("***"));
+}
+
+#[test]
+fn check_config_accepts_a_non_loopback_listen_without_tokens() {
+    let out = lattice(&["check-config"])
+        .env("LATTICE_LISTEN", "0.0.0.0:4318")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("0.0.0.0:4318"), "{stdout}");
+}
+
+#[cfg(unix)]
+#[test]
+fn writer_token_values_never_appear_in_captured_output() {
+    use std::io::{BufRead, Read};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    const TOKEN: &str = "raw-alpha-token-never-logged";
+    const OTHER: &str = "raw-beta-token-never-logged";
+    let tokens = format!(
+        "[{{\"name\":\"alpha\",\"value\":\"{TOKEN}\"}},{{\"name\":\"beta\",\"value\":\"{OTHER}\"}}]"
+    );
+    let mut child = lattice(&["serve", "--listen", "127.0.0.1:0"])
+        .env("LATTICE_AUTH__WRITER_TOKENS", tokens)
+        .env("RUST_LOG", "trace")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = child.stderr.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let stderr_thread = std::thread::spawn(move || {
+        let mut lines = Vec::new();
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.contains("\"serving\"") {
+                let _ = tx.send(line.clone());
+            }
+            lines.push(line);
+        }
+        lines
+    });
+    let stdout_thread = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let mut out = stdout;
+        out.read_to_end(&mut bytes).unwrap();
+        bytes
+    });
+    let serving = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("a serving line within 20 s");
+    let line: serde_json::Value = serde_json::from_str(&serving).unwrap();
+    let addr: std::net::SocketAddr = line["fields"]["listen"].as_str().unwrap().parse().unwrap();
+
+    let body = super::common::export("success");
+    let accepted = send_http(addr, Some(TOKEN), "POST", "/v1/traces", &body);
+    let refused = send_http(addr, Some("wrong-token"), "POST", "/v1/traces", &body);
+    let health = send_http(addr, None, "GET", "/healthz", b"");
+
+    child.kill().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if child.try_wait().unwrap().is_none() {
+        child.kill().unwrap();
+        child.wait().unwrap();
+    }
+    let stderr_lines = stderr_thread.join().unwrap();
+    let stdout_bytes = stdout_thread.join().unwrap();
+    let captured = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&stdout_bytes),
+        stderr_lines.join("\n")
+    );
+
+    assert_eq!(accepted, 200, "{captured}");
+    assert_eq!(refused, 401, "{captured}");
+    assert_eq!(health, 200, "{captured}");
+    assert!(!captured.contains(TOKEN), "raw token in captured output");
+    assert!(!captured.contains(OTHER), "raw token in captured output");
+    assert!(captured.contains("\"ingested\""), "{captured}");
+    assert!(captured.contains("\"writer\":\"alpha\""), "{captured}");
+}
+
+#[cfg(unix)]
+fn send_http(
+    addr: std::net::SocketAddr,
+    token: Option<&str>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> u16 {
+    use std::io::{Read, Write};
+    use std::time::Duration;
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut head = format!("{method} {path} HTTP/1.1\r\nhost: {addr}\r\nconnection: close\r\n");
+    if method == "POST" {
+        head.push_str("content-type: application/json\r\n");
+        head.push_str(&format!("content-length: {}\r\n", body.len()));
+    }
+    if let Some(token) = token {
+        head.push_str(&format!("authorization: Bearer {token}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(body).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8(response).unwrap();
+    text.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
 #[test]
@@ -210,7 +375,7 @@ fn show_prints_a_run_as_tsv_and_json() {
     let body = super::common::export("success");
     let decoded = lattice_shell::otel::decode(&body).unwrap();
     let traces = lattice_shell::otel::group(&decoded, &Default::default());
-    store.write_trace(&traces[0]).unwrap();
+    store.write_trace(&traces[0], None).unwrap();
     store.close().unwrap();
 
     let trace = "0102030405060708090a0b0c0d0e0f10";
