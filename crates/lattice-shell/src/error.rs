@@ -11,6 +11,10 @@
 //! @joestump 12/29/2026 - Added the unauthorized code for the trace receiver.
 //! @joestump 12/29/2026 - Added the unsupported media type refusal for
 //!   OTLP encodings the trace receiver cannot decode.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #8: the search error, for
+//!   a graph that holds no run under the trace asked for, or holds one
+//!   without the vector the search queries.
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -147,6 +151,10 @@ pub enum Error {
     /// Could not bind the listener.
     #[error("could not listen on {0}")]
     Listen(String),
+    /// The graph could not serve a search: no run under that trace id, or a
+    /// run without the vector the search queries.
+    #[error("search: {0}")]
+    Search(String),
 }
 
 impl Error {
@@ -167,6 +175,7 @@ impl Error {
             Error::Signals(_) => Code::Config,
             Error::NoRoute => Code::NoRoute,
             Error::Listen(_) => Code::Config,
+            Error::Search(_) => Code::NoRoute,
         }
     }
 

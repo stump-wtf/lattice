@@ -50,6 +50,11 @@
 //! @joestump 12/29/2026 - OTLP/protobuf uses the published generated
 //!   messages and converts into this same shape before the shared
 //!   validation, content policy and run reconstruction.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #5: a span's kind is read
+//!   from the wire in both encodings, and `run_facts` folds one trace's
+//!   spans into the facts the run describes itself with: model, harness,
+//!   token usage, error type and duration.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -119,6 +124,11 @@ pub struct SpanRecord {
     /// What the span is about.
     #[serde(default)]
     pub name: Option<String>,
+    /// The span's kind, as OTLP sends it: the wire number, or the name of
+    /// one of the `SPAN_KIND_*` values. Absent means unspecified, the OTLP
+    /// default.
+    #[serde(default, deserialize_with = "decimal")]
+    pub kind: Option<String>,
     /// Start of the span, nanoseconds since the epoch, in decimal.
     #[serde(default, deserialize_with = "decimal")]
     pub start_time_unix_nano: Option<String>,
@@ -479,7 +489,7 @@ fn content_object(attributes: &[KeyValue]) -> serde_json::Map<String, serde_json
 }
 
 /// The spans of one trace, grouped, with the run markers read from them.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Trace {
     /// The trace's identifier, decoded.
     pub id: TraceId,
@@ -548,6 +558,86 @@ pub fn observe(trace: &Trace) -> Vec<Observation> {
         });
     }
     observations
+}
+
+/// The facts one trace's spans carry about the run they belong to: the
+/// model, the harness and the first error type. Measured from the spans,
+/// never from a stored aggregate. Tokens, duration and span counts fold
+/// from the graph in the store, because a trace may arrive over several
+/// exports and the run describes all of them.
+///
+/// Governing: ADR-0001, ADR-0002.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RunFacts {
+    /// The model from `gen_ai.request.model`, when a span carried it.
+    pub model: Option<String>,
+    /// The harness, from `service.name`.
+    pub harness: Option<String>,
+    /// The first non-empty `error.type` seen on the trace.
+    pub error_type: Option<String>,
+}
+
+/// Folds one trace's spans into the facts the run describes itself with.
+/// A span that reported nothing leaves its fact absent: absent is not zero.
+///
+/// Governing: ADR-0001, ADR-0002.
+pub fn run_facts(trace: &Trace) -> RunFacts {
+    let mut facts = RunFacts::default();
+    for span in &trace.spans {
+        if facts.model.is_none() {
+            facts.model = find(
+                span.attributes.as_deref().unwrap_or_default(),
+                "gen_ai.request.model",
+            )
+            .and_then(|value| value.identifier());
+        }
+        if facts.harness.is_none() {
+            facts.harness =
+                find(&span.resource, "service.name").and_then(|value| value.identifier());
+        }
+        if facts.error_type.is_none() {
+            facts.error_type = find(span.attributes.as_deref().unwrap_or_default(), "error.type")
+                .and_then(|value| value.string_value.clone())
+                .filter(|text| !text.is_empty());
+        }
+    }
+    facts
+}
+
+/// The OTLP span kind names, by wire value: the number an SDK sends, or the
+/// trailing word of a `SPAN_KIND_*` name. Anything else reads unspecified,
+/// the OTLP default, because an unreadable kind is not a kind.
+pub fn span_kind_name(kind: Option<&str>) -> &'static str {
+    let text = kind.unwrap_or_default().trim();
+    if let Ok(number) = text.parse::<u32>() {
+        return match number {
+            1 => "internal",
+            2 => "server",
+            3 => "client",
+            4 => "producer",
+            5 => "consumer",
+            _ => "unspecified",
+        };
+    }
+    let name = text.rsplit_once('_').map_or(text, |(_, last)| last);
+    match name.to_ascii_lowercase().as_str() {
+        "internal" => "internal",
+        "server" => "server",
+        "client" => "client",
+        "producer" => "producer",
+        "consumer" => "consumer",
+        _ => "unspecified",
+    }
+}
+
+/// The input tokens a span reported, when it reported them.
+pub fn input_tokens(span: &SpanRecord) -> Option<u64> {
+    integer_on(span, "gen_ai.usage.input_tokens")
+}
+
+/// The output tokens a span reported, when it reported them.
+pub fn output_tokens(span: &SpanRecord) -> Option<u64> {
+    integer_on(span, "gen_ai.usage.output_tokens")
 }
 
 /// Whether a span recorded an error: its status is `Error`, or it carries

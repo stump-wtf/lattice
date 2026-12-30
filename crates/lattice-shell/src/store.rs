@@ -25,6 +25,20 @@
 //!   and stored content remains until the operator deletes the data directory.
 //! @joestump 12/29/2026 - A run records the name of the writer that most
 //!   recently sent an export for it. The token value never reaches the store.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #5: the run describes
+//!   itself. Model, harness and error type are set from the export that
+//!   carries them and never cleared by one that does not; tokens, duration
+//!   and span counts fold from every span the run holds, in arrival order,
+//!   so a trace split over exports keeps one set of totals and a repeat
+//!   export recomputes the same ones in place.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #7: the startup schema
+//!   carries a vector index over the run's embedding and a BM25 fulltext
+//!   index over its error type and attribute text, and every write folds
+//!   the run's text (`search_text`) beside its other facts, read back so a
+//!   split trace keeps the text of every export.
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use engram::{Database, Error as EngramError, Options, Param};
@@ -33,11 +47,15 @@ use lattice_decision_core::outcome::TaskResult;
 /// The schema, as one statement list run at startup. Constraints are
 /// idempotent (`IF NOT EXISTS`), so a restart on an existing directory is
 /// safe. `Run` is keyed on its trace, so a re-exported trace merges into the
-/// one run rather than making a second one.
+/// one run rather than making a second one. The vector index covers the
+/// embedding `embed_and_store` writes; the fulltext index scores BM25 by
+/// default and covers the error type beside the run's folded text.
 pub const SCHEMA: &str = "
 CREATE CONSTRAINT span_identity IF NOT EXISTS FOR (s:Span) REQUIRE (s.trace_id, s.span_id) IS UNIQUE;
 CREATE CONSTRAINT run_identity IF NOT EXISTS FOR (r:Run) REQUIRE r.trace_id IS UNIQUE;
 CREATE CONSTRAINT evaluation_identity IF NOT EXISTS FOR (e:Evaluation) REQUIRE e.evaluation_id IS UNIQUE;
+CREATE VECTOR INDEX run_embedding IF NOT EXISTS FOR (r:Run) ON r.embedding;
+CREATE FULLTEXT INDEX run_text IF NOT EXISTS FOR (r:Run) ON EACH [r.error_type, r.search_text];
 ";
 
 /// An open database. Clone-cheap: every clone is the same database.
@@ -81,6 +99,14 @@ impl Store {
     pub fn close(&self) -> Result<(), EngramError> {
         self.database.close()?;
         Ok(())
+    }
+
+    /// A session for the caller that drives it. Engram's session hands work
+    /// to the engine threads and blocks the caller for the reply, so the
+    /// receiver drives one on a blocking task; `embed_and_store` drives one
+    /// across its awaits.
+    pub fn session(&self) -> Result<engram::Session, EngramError> {
+        self.database.session()
     }
 
     /// Writes one trace's projection. A span already present is left as it
@@ -175,6 +201,11 @@ impl Store {
                 continue;
             };
             let tokens = super::otel::tokens(span).and_then(|count| i64::try_from(count).ok());
+            let tokens_input =
+                super::otel::input_tokens(span).and_then(|count| i64::try_from(count).ok());
+            let tokens_output =
+                super::otel::output_tokens(span).and_then(|count| i64::try_from(count).ok());
+            let kind = super::otel::span_kind_name(span.kind.as_deref());
             let message_content = super::otel::message_content(span);
             let statement = session.run(
                 "MATCH (r:Run {trace_id: $trace})
@@ -185,6 +216,9 @@ impl Store {
                                s.telemetry_error = $error,
                                s.parent_span_id = $parent,
                                s.tokens = $tokens,
+                               s.tokens_input = $tokens_input,
+                               s.tokens_output = $tokens_output,
+                               s.kind = $kind,
                                s.message_content = $message_content,
                                s.ordinal = $ordinal
                  MERGE (r)-[:CONTAINS]->(s)",
@@ -203,6 +237,9 @@ impl Store {
                     ("error", Param::from(super::otel::telemetry_error(span))),
                     ("parent", Param::from(span.parent_span_id.clone())),
                     ("tokens", Param::from(tokens)),
+                    ("tokens_input", Param::from(tokens_input)),
+                    ("tokens_output", Param::from(tokens_output)),
+                    ("kind", Param::from(kind)),
                     ("message_content", Param::from(message_content)),
                     ("ordinal", Param::from(ordinal)),
                 ],
@@ -215,6 +252,157 @@ impl Store {
                 duplicates = duplicates.saturating_add(1);
             }
         }
+        // The run describes itself. Model, harness and error type come from
+        // the export that carries them, in the marker pattern: set whenever
+        // an export carries them, never cleared by one that does not.
+        let facts = super::otel::run_facts(trace);
+        if let Some(model) = &facts.model {
+            session.run(
+                "MATCH (r:Run {trace_id: $trace}) SET r.model = $model",
+                [
+                    ("trace", Param::from(trace_hex.clone())),
+                    ("model", Param::from(model.clone())),
+                ],
+            )?;
+        }
+        if let Some(harness) = &facts.harness {
+            session.run(
+                "MATCH (r:Run {trace_id: $trace}) SET r.harness = $harness",
+                [
+                    ("trace", Param::from(trace_hex.clone())),
+                    ("harness", Param::from(harness.clone())),
+                ],
+            )?;
+        }
+        if let Some(error_type) = &facts.error_type {
+            session.run(
+                "MATCH (r:Run {trace_id: $trace}) SET r.error_type = $error_type",
+                [
+                    ("trace", Param::from(trace_hex.clone())),
+                    ("error_type", Param::from(error_type.clone())),
+                ],
+            )?;
+        }
+        // Tokens, duration and span counts fold from every span the run
+        // holds, in arrival order, so a split trace keeps one set of totals.
+        // The run's own facts are read back first, so the folded text keeps
+        // what earlier exports carried.
+        let mut run_model: Option<String> = None;
+        let mut run_harness: Option<String> = None;
+        let mut run_error_type: Option<String> = None;
+        for row in session.run(
+            "MATCH (r:Run {trace_id: $trace}) RETURN r.model, r.harness, r.error_type",
+            [("trace", Param::from(trace_hex.clone()))],
+        )? {
+            let row = row?;
+            run_model = row.str(0).map(str::to_string);
+            run_harness = row.str(1).map(str::to_string);
+            run_error_type = row.str(2).map(str::to_string);
+        }
+        let mut span_names: Vec<String> = Vec::new();
+        let mut rows = session.run(
+            "MATCH (r:Run {trace_id: $trace})-[:CONTAINS]->(s:Span)
+             RETURN s.tokens, s.tokens_input, s.tokens_output, s.start_ns, s.end_ns, s.kind, s.name
+             ORDER BY s.ordinal",
+            [("trace", Param::from(trace_hex.clone()))],
+        )?;
+        let mut span_count = 0i64;
+        let mut kinds: BTreeMap<String, i64> = BTreeMap::new();
+        let mut tokens_total = 0i64;
+        let mut reported_total = false;
+        let mut tokens_input = 0i64;
+        let mut reported_input = false;
+        let mut tokens_output = 0i64;
+        let mut reported_output = false;
+        let mut first_start: Option<u128> = None;
+        let mut last_end: Option<u128> = None;
+        for row in rows.by_ref() {
+            let row = row?;
+            span_count = span_count.saturating_add(1);
+            if let Some(kind) = row.str(5) {
+                let count = kinds.entry(kind.to_string()).or_insert(0);
+                *count = count.saturating_add(1);
+            }
+            if let Some(name) = row.str(6) {
+                span_names.push(name.to_string());
+            }
+            if let Some(total) = row.int(0) {
+                tokens_total = tokens_total.saturating_add(total.max(0));
+                reported_total = true;
+            }
+            if let Some(input) = row.int(1) {
+                tokens_input = tokens_input.saturating_add(input.max(0));
+                reported_input = true;
+            }
+            if let Some(output) = row.int(2) {
+                tokens_output = tokens_output.saturating_add(output.max(0));
+                reported_output = true;
+            }
+            if let Some(start) = row.str(3).and_then(|text| text.parse::<u128>().ok()) {
+                first_start = Some(first_start.map_or(start, |old: u128| old.min(start)));
+            }
+            if let Some(end) = row.str(4).and_then(|text| text.parse::<u128>().ok()) {
+                last_end = Some(last_end.map_or(end, |old: u128| old.max(end)));
+            }
+        }
+        rows.summary();
+        let duration = match (first_start, last_end) {
+            (Some(start), Some(end)) => i64::try_from(end.saturating_sub(start)).ok(),
+            _ => None,
+        };
+        let span_kinds = {
+            let mut map = serde_json::Map::new();
+            for (kind, count) in &kinds {
+                map.insert(kind.clone(), serde_json::json!(count));
+            }
+            serde_json::Value::Object(map).to_string()
+        };
+        // The run's text: what the fulltext index covers and the vector
+        // describes — harness, model, the span names in arrival order and
+        // the error type.
+        let search_text = {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(harness) = run_harness {
+                parts.push(harness);
+            }
+            if let Some(model) = run_model {
+                parts.push(model);
+            }
+            parts.extend(span_names);
+            if let Some(error_type) = run_error_type {
+                parts.push(error_type);
+            }
+            parts.join(" ")
+        };
+        session.run(
+            "MATCH (r:Run {trace_id: $trace})
+             SET r.span_count = $span_count,
+                 r.span_kinds = $span_kinds,
+                 r.search_text = $search_text,
+                 r.duration_ns = $duration_ns,
+                 r.tokens_input = $tokens_input,
+                 r.tokens_output = $tokens_output,
+                 r.tokens_total = $tokens_total",
+            [
+                ("trace", Param::from(trace_hex.clone())),
+                ("span_count", Param::from(span_count)),
+                ("span_kinds", Param::from(span_kinds)),
+                ("search_text", Param::from(search_text)),
+                ("duration_ns", Param::from(duration)),
+                (
+                    "tokens_input",
+                    Param::from(reported_input.then_some(tokens_input)),
+                ),
+                (
+                    "tokens_output",
+                    Param::from(reported_output.then_some(tokens_output)),
+                ),
+                (
+                    "tokens_total",
+                    Param::from(reported_total.then_some(tokens_total)),
+                ),
+            ],
+        )?;
         Ok(Writes {
             written,
             duplicates,

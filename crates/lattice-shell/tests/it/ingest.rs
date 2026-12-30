@@ -3,6 +3,11 @@
 //!
 //! @joestump 12/29/2026 - The socket client presents the test writer token,
 //!   and a refused request is answered before its body is sent.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #7: the run indexes and
+//!   the embedding wiring. The schema carries them, a restart keeps them, a
+//!   search after writes finds the run, a scripted endpoint stores vectors
+//!   and a dead one keeps the run.
 use axum::http::StatusCode;
 use lattice_shell::config::Config;
 use lattice_shell::otel::{self, Trace};
@@ -863,6 +868,7 @@ fn every_property_the_store_writes_is_on_the_allowlist() {
         span_keys,
         [
             "end_ns",
+            "kind",
             "message_content",
             "name",
             "ordinal",
@@ -877,10 +883,407 @@ fn every_property_the_store_writes_is_on_the_allowlist() {
         run_keys,
         [
             "created_at",
+            "harness",
+            "search_text",
+            "span_count",
+            "span_kinds",
             "task_outcome",
             "telemetry_error",
             "trace_id",
             "writer_name",
         ]
     );
+}
+
+/// A harness trace as an agent runtime sends it: a request span, a model
+/// span carrying the model and its token usage, and a tool span carrying an
+/// error type. One resource, so one harness.
+fn harness_export() -> Vec<u8> {
+    serde_json::json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "crush"}},
+                {"key": "lattice.eval.agent", "value": {"stringValue": "crush"}},
+            ]},
+            "scopeSpans": [{"spans": [
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "0102030405060708",
+                    "name": "request",
+                    "kind": 2,
+                    "startTimeUnixNano": "100",
+                    "endTimeUnixNano": "900",
+                    "attributes": [
+                        {"key": "lattice.eval.task_outcome", "value": {"stringValue": "success"}},
+                        {"key": "lattice.eval.run_id", "value": {"stringValue": "run-7"}},
+                    ],
+                },
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "1112131415161718",
+                    "parentSpanId": "0102030405060708",
+                    "name": "chat gpt-5",
+                    "kind": 3,
+                    "startTimeUnixNano": "120",
+                    "endTimeUnixNano": "800",
+                    "attributes": [
+                        {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-5"}},
+                        {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100"}},
+                        {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "25"}},
+                        {"key": "gen_ai.usage.total_tokens", "value": {"intValue": "125"}},
+                    ],
+                },
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "2112131415161718",
+                    "parentSpanId": "0102030405060708",
+                    "name": "tool.call",
+                    "kind": 1,
+                    "startTimeUnixNano": "110",
+                    "endTimeUnixNano": "150",
+                    "attributes": [
+                        {"key": "error.type", "value": {"stringValue": "TimeoutError"}},
+                    ],
+                },
+            ]}],
+        }],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn a_harness_trace_folds_its_spans_into_one_run() {
+    let store = Store::open(None).unwrap();
+    let decoded = otel::decode(&harness_export()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    let first = store.write_trace(&traces[0], None).unwrap();
+    assert_eq!(first.written, 5, "an agent, a run and three spans");
+    let runs = store
+        .query(
+            "MATCH (r:Run) RETURN r.trace_id, r.model, r.harness, r.task_outcome, r.run_id, \
+             r.error_type, r.duration_ns, r.span_count, r.span_kinds, \
+             r.tokens_input, r.tokens_output, r.tokens_total",
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0],
+        [
+            "0102030405060708090a0b0c0d0e0f10",
+            "gpt-5",
+            "crush",
+            "success",
+            "run-7",
+            "TimeoutError",
+            "800",
+            "3",
+            r#"{"client":1,"internal":1,"server":1}"#,
+            "100",
+            "25",
+            "125",
+        ]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn a_repeat_export_updates_the_run_in_place() {
+    let store = Store::open(None).unwrap();
+    let decoded = otel::decode(&harness_export()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    let first = store.write_trace(&traces[0], None).unwrap();
+    let again = store.write_trace(&traces[0], None).unwrap();
+    assert_eq!(first.written, 5);
+    assert_eq!(again.written, 0, "a repeat creates nothing new");
+    assert_eq!(again.duplicates, 3, "every span is a duplicate");
+    let counts = store.query("MATCH (r:Run) RETURN count(r)").unwrap();
+    assert_eq!(counts, [["1"]], "one run, updated in place");
+    let facts = store
+        .query("MATCH (r:Run) RETURN r.span_count, r.span_kinds, r.tokens_total, r.duration_ns")
+        .unwrap();
+    assert_eq!(
+        facts,
+        [["3", r#"{"client":1,"internal":1,"server":1}"#, "125", "800"]]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn a_split_trace_keeps_the_facts_of_every_export() {
+    // The model and tool spans arrive first, the root last; neither export
+    // undoes what the other carried.
+    let store = Store::open(None).unwrap();
+    let export_a = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"crush"}}]},"scopeSpans":[{"spans":[
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"chat gpt-5","kind":3,"startTimeUnixNano":"120","endTimeUnixNano":"800","attributes":[
+            {"key":"gen_ai.request.model","value":{"stringValue":"gpt-5"}},
+            {"key":"gen_ai.usage.input_tokens","value":{"intValue":"100"}},
+            {"key":"gen_ai.usage.output_tokens","value":{"intValue":"25"}}
+        ]},
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"2112131415161718","parentSpanId":"0102030405060708","name":"tool.call","kind":1,"startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[
+            {"key":"error.type","value":{"stringValue":"TimeoutError"}}
+        ]}
+    ]}]}]}"#;
+    let export_b = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"request","kind":2,"startTimeUnixNano":"100","endTimeUnixNano":"900"}
+    ]}]}]}"#;
+    for body in [export_a, export_b] {
+        let decoded = otel::decode(body.as_bytes()).unwrap();
+        for trace in otel::group(&decoded, &Config::default().eval) {
+            store.write_trace(&trace, None).unwrap();
+        }
+    }
+    let runs = store
+        .query(
+            "MATCH (r:Run) RETURN r.model, r.harness, r.error_type, \
+             r.tokens_input, r.tokens_output, r.tokens_total, \
+             r.duration_ns, r.span_count, r.span_kinds",
+        )
+        .unwrap();
+    assert_eq!(
+        runs,
+        [[
+            "gpt-5",
+            "crush",
+            "TimeoutError",
+            "100",
+            "25",
+            "125",
+            "800",
+            "3",
+            r#"{"client":1,"internal":1,"server":1}"#,
+        ]]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn the_span_kind_names_cover_the_otlp_values() {
+    assert_eq!(otel::span_kind_name(Some("2")), "server");
+    assert_eq!(otel::span_kind_name(Some("SPAN_KIND_CLIENT")), "client");
+    assert_eq!(otel::span_kind_name(Some("producer")), "producer");
+    assert_eq!(otel::span_kind_name(None), "unspecified");
+    assert_eq!(otel::span_kind_name(Some("9")), "unspecified");
+}
+
+/// The names `SHOW INDEXES` lists, in the order the graph holds them.
+fn index_names(store: &Store) -> Vec<String> {
+    store
+        .query("SHOW INDEXES")
+        .unwrap()
+        .into_iter()
+        .map(|row| row[0].clone())
+        .collect()
+}
+
+#[test]
+fn the_startup_schema_carries_the_run_indexes() {
+    let store = Store::open(None).unwrap();
+    let names = index_names(&store);
+    assert!(names.contains(&"run_embedding".to_string()), "{names:?}");
+    assert!(names.contains(&"run_text".to_string()), "{names:?}");
+    store.close().unwrap();
+}
+
+#[test]
+fn the_indexes_survive_a_restart() {
+    let dir = temp_dir("indexes-restart");
+    let store = Store::open(Some(&dir)).unwrap();
+    let decoded = otel::decode(&super::common::export("success")).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    store.write_trace(&traces[0], None).unwrap();
+    store.close().unwrap();
+
+    // Reopening applies the schema again on an existing directory; the
+    // indexes must still be there and the run still readable.
+    let store = Store::open(Some(&dir)).unwrap();
+    let names = index_names(&store);
+    assert!(names.contains(&"run_embedding".to_string()), "{names:?}");
+    assert!(names.contains(&"run_text".to_string()), "{names:?}");
+    let runs = store.query("MATCH (r:Run) RETURN count(r)").unwrap();
+    assert_eq!(runs, [["1"]]);
+    store.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_search_after_writes_finds_the_run() {
+    let store = Store::open(None).unwrap();
+    let export = |trace: &str, error: &str| {
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"crush"}}}}]}},"scopeSpans":[{{"spans":[
+                {{"traceId":"{trace}","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900"}},
+                {{"traceId":"{trace}","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[{{"key":"error.type","value":{{"stringValue":"{error}"}}}}]}}
+            ]}}]}}]}}"#
+        )
+    };
+    for (trace, error) in [
+        ("0102030405060708090a0b0c0d0e0f10", "timeout"),
+        ("ff02030405060708090a0b0c0d0e0f10", "quota"),
+    ] {
+        let decoded = otel::decode(export(trace, error).as_bytes()).unwrap();
+        for trace_grouped in otel::group(&decoded, &Config::default().eval) {
+            store.write_trace(&trace_grouped, None).unwrap();
+        }
+    }
+    // The fulltext index finds the timed-out run by its error type.
+    let found = store
+        .query(
+            "CALL db.index.fulltext.queryNodes('run_text', 'timeout') YIELD node, score \
+             RETURN node.trace_id",
+        )
+        .unwrap();
+    assert_eq!(found, [["0102030405060708090a0b0c0d0e0f10"]]);
+    // Vectors are written by the procedure the ingest path uses, and the
+    // vector index answers nearest first.
+    store
+        .query(
+            "MATCH (r:Run {trace_id: '0102030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [1.0, 0.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    store
+        .query(
+            "MATCH (r:Run {trace_id: 'ff02030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [0.0, 1.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    let nearest = store
+        .query(
+            "CALL db.index.vector.queryNodes('run_embedding', 2, [1.0, 0.0, 0.0]) YIELD node, score \
+             RETURN node.trace_id",
+        )
+        .unwrap();
+    assert_eq!(
+        nearest,
+        [
+            ["0102030405060708090a0b0c0d0e0f10"],
+            ["ff02030405060708090a0b0c0d0e0f10"],
+        ]
+    );
+    store.close().unwrap();
+}
+
+/// A local endpoint that answers every request with one vector, `[1, 2, 3]`,
+/// for the single input. Answers what it saw: each request body.
+async fn embedding_endpoint() -> (
+    String,
+    std::sync::Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", server.local_addr().unwrap());
+    let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let log = std::sync::Arc::clone(&seen);
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = server.accept().await {
+            let log = std::sync::Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut bytes = Vec::new();
+                let mut buffer = [0u8; 4096];
+                // Read the head, then the body it names.
+                let (head_end, length) = loop {
+                    if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&bytes[..at]).to_string();
+                        let length = head
+                            .lines()
+                            .find_map(|line| {
+                                let (name, value) = line.split_once(':')?;
+                                name.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().ok())?
+                            })
+                            .unwrap_or(0);
+                        break (at + 4, length);
+                    }
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    bytes.extend_from_slice(&buffer[..read]);
+                };
+                while bytes.len() < head_end + length {
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let body: serde_json::Value =
+                    serde_json::from_slice(&bytes[head_end..]).unwrap_or_default();
+                log.lock().await.push(body);
+                let text = serde_json::json!({"data": [
+                    {"index": 0, "embedding": [1.0, 2.0, 3.0]}
+                ]})
+                .to_string();
+                let answer = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
+                    text.len()
+                );
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (url, seen)
+}
+
+#[tokio::test]
+async fn ingest_stores_the_vector_from_a_scripted_endpoint() {
+    let (url, seen) = embedding_endpoint().await;
+    let app = super::common::app_with_embedding(&url);
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN))
+        .body(axum::body::Body::from(super::common::export("success")))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app.clone()), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = seen.lock().await;
+    let request = seen.first().unwrap();
+    let input = request["input"].as_array().unwrap();
+    assert_eq!(input.len(), 1);
+    let text = input[0].as_str().unwrap();
+    assert!(text.contains("crush"), "{text}");
+    assert!(text.contains("agent.run"), "{text}");
+    assert!(text.contains("tool.call"), "{text}");
+    assert!(text.contains("TimeoutError"), "{text}");
+    drop(seen);
+    // The run carries its vector: the endpoint's [1, 2, 3] is the nearest.
+    let nearest = app
+        .store
+        .query(
+            "CALL db.index.vector.queryNodes('run_embedding', 1, [1.0, 2.0, 3.0]) YIELD node, score \
+             RETURN node.trace_id",
+        )
+        .unwrap();
+    assert_eq!(nearest, [["0102030405060708090a0b0c0d0e0f10"]]);
+}
+
+#[tokio::test]
+async fn ingest_keeps_the_run_when_the_endpoint_is_dead() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", server.local_addr().unwrap());
+    drop(server); // Released: connections to it are refused.
+    let app = super::common::app_with_embedding(&url);
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN))
+        .body(axum::body::Body::from(super::common::export("success")))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app.clone()), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let runs = app
+        .store
+        .query("MATCH (r:Run) RETURN count(r), r.search_text")
+        .unwrap();
+    assert_eq!(runs, [["1", "crush agent.run tool.call TimeoutError"]]);
+    let without = app
+        .store
+        .query("MATCH (r:Run) WHERE r.embedding IS NULL RETURN count(r)")
+        .unwrap();
+    assert_eq!(without, [["1"]], "the run is kept without a vector");
 }

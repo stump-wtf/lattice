@@ -58,7 +58,7 @@ mod common {
                 value: (*value).to_string(),
             })
             .collect();
-        App::new(config, Store::open(None).unwrap())
+        App::new(config, Store::open(None).unwrap()).unwrap()
     }
 
     /// An `App` with the given message-content policy.
@@ -66,6 +66,20 @@ mod common {
         let mut app = app();
         app.config.otel.message_content = policy;
         app
+    }
+
+    /// An `App` whose embedding endpoint is `endpoint`, served by the model
+    /// `embed-test`, with a two-second call timeout.
+    pub fn app_with_embedding(endpoint: &str) -> App {
+        let mut config = Config::default();
+        config.auth.writer_tokens = vec![WriterToken {
+            name: WRITER.to_string(),
+            value: TOKEN.to_string(),
+        }];
+        config.embedding.endpoint = Some(endpoint.to_string());
+        config.embedding.model = Some("embed-test".to_string());
+        config.embedding.timeout_seconds = 2;
+        App::new(config, Store::open(None).unwrap()).unwrap()
     }
 
     /// A two-span trace whose root carries the three run markers.

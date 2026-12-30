@@ -62,6 +62,7 @@ make proofs     # verify + mutants, after a change to the core
 make build
 ./target/debug/lattice serve --data-dir ./data
 ./target/debug/lattice show --data-dir ./data 0102030405060708090a0b0c0d0e0f10
+./target/debug/lattice similar --data-dir ./data 0102030405060708090a0b0c0d0e0f10
 ```
 
 One process owns the data directory at a time, so stop `serve` before `show`.
@@ -82,6 +83,10 @@ configured, `serve` refuses a non-loopback listen address at startup;
 | Drain after SIGTERM | 8 s | Docker kills a container 10 s after asking |
 
 Read a run back with `lattice show --data-dir <dir> <trace-id>`, or `--json`.
+Find the runs nearest one with `lattice similar --data-dir <dir> <trace-id>`,
+nearest first by the graph's hybrid search over the run's vector and text;
+`--limit` (default 10) bounds the result, `--json` prints it as for `show`.
+An unknown trace and a run with no vector are errors, not an empty list.
 
 Point an OpenTelemetry SDK's OTLP/HTTP exporter at it. Both encodings are
 accepted at `POST /v1/traces`: `application/json` and `application/x-protobuf`.
