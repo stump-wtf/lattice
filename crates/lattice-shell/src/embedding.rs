@@ -109,12 +109,15 @@ impl From<engram::Error> for EmbedError {
 /// Counts failures in a row and remembers when the breaker opened. Time is
 /// passed in as a `Duration` from any fixed epoch, so a test moves the clock
 /// instead of sleeping. Once open, the first caller after the window takes a
-/// trial call (`trial_in_flight`); concurrent callers wait until it completes.
+/// trial call (`trial_taken_at`); concurrent callers wait until it completes.
+/// A trial whose caller never comes back (the future dropped before any
+/// `record_*` ran) is superseded by a fresh trial a window after it was
+/// taken, so an abandoned trial cannot shut the breaker for good.
 #[derive(Debug, Default)]
 pub struct Breaker {
     failures: u32,
     opened_at: Option<Duration>,
-    trial_in_flight: bool,
+    trial_taken_at: Option<Duration>,
 }
 
 impl Breaker {
@@ -129,18 +132,21 @@ impl Breaker {
     /// Whether a call may go out at `now`. While the breaker is closed every
     /// call goes out. Once open, the first caller after the window takes the
     /// trial and concurrent callers get the breaker-open error; the trial is
-    /// freed when its call completes, whatever the answer was. A call that
-    /// opens the breaker on its own failure has already gone out, so the
-    /// check comes first.
+    /// freed when its call completes, whatever the answer was, and one whose
+    /// caller dropped out is superseded a window after it was taken. A call
+    /// that opens the breaker on its own failure has already gone out, so
+    /// the check comes first.
     pub fn check(&mut self, now: Duration) -> Result<(), EmbedError> {
         if !self.closed_at(now) {
             return Err(EmbedError::BreakerOpen);
         }
         if self.opened_at.is_some() {
-            if self.trial_in_flight {
-                return Err(EmbedError::BreakerOpen);
+            match self.trial_taken_at {
+                Some(taken) if now.saturating_sub(taken) < BREAKER_WINDOW => {
+                    return Err(EmbedError::BreakerOpen);
+                }
+                _ => self.trial_taken_at = Some(now),
             }
-            self.trial_in_flight = true;
         }
         Ok(())
     }
@@ -149,13 +155,13 @@ impl Breaker {
     pub fn record_success(&mut self) {
         self.failures = 0;
         self.opened_at = None;
-        self.trial_in_flight = false;
+        self.trial_taken_at = None;
     }
 
     /// A call failed. The third in a row opens the breaker at `now`.
     pub fn record_failure(&mut self, now: Duration) {
         self.failures = self.failures.saturating_add(1);
-        self.trial_in_flight = false;
+        self.trial_taken_at = None;
         if self.failures >= BREAKER_THRESHOLD {
             self.opened_at = Some(now);
         }
@@ -165,7 +171,7 @@ impl Breaker {
     /// completed: the failure count is untouched, but the trial slot is free
     /// for the next caller.
     pub fn record_request_error(&mut self) {
-        self.trial_in_flight = false;
+        self.trial_taken_at = None;
     }
 
     /// The failures counted in a row.
@@ -988,6 +994,56 @@ mod tests {
         // After a fresh window a single caller is admitted again.
         let after = later + BREAKER_WINDOW;
         assert!(embedder.accepts_at(after));
+        let error = embedder.embed(&text, after).await.unwrap_err();
+        assert!(
+            matches!(error, EmbedError::Status { status: 500 }),
+            "{error:?}"
+        );
+        assert_eq!(seen.lock().await.len(), BREAKER_THRESHOLD as usize + 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_trial_frees_the_slot_for_the_next_caller()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let status = Arc::new(AtomicU16::new(500));
+        let garble = Arc::new(AtomicBool::new(false));
+        let hold = Arc::new(AtomicU64::new(0));
+        let (url, seen) =
+            listener_with(Arc::clone(&status), Arc::clone(&garble), Arc::clone(&hold)).await;
+        let embedder = Arc::new(an_embedder(&config(url, None)));
+        let text = ["a".to_string()];
+        for _ in 0..BREAKER_THRESHOLD {
+            let _ = embedder.embed(&text, now()).await;
+        }
+
+        // The window passes and a trial goes out. Then its caller drops the
+        // future (a timeout or a cancelled task) before the endpoint answers.
+        hold.store(500, Ordering::SeqCst);
+        let later = now() + BREAKER_WINDOW;
+        let task = {
+            let embedder = Arc::clone(&embedder);
+            let text = text.clone();
+            tokio::spawn(async move { embedder.embed(&text, later).await })
+        };
+        for _ in 0..100 {
+            if seen.lock().await.len() == BREAKER_THRESHOLD as usize + 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            seen.lock().await.len(),
+            BREAKER_THRESHOLD as usize + 1,
+            "the trial went out"
+        );
+        task.abort();
+        let _ = task.await;
+        hold.store(0, Ordering::SeqCst);
+
+        // The dropped trial left no answer. The next caller after the window
+        // must still be admitted instead of the breaker staying shut forever.
+        let after = later + BREAKER_WINDOW;
         let error = embedder.embed(&text, after).await.unwrap_err();
         assert!(
             matches!(error, EmbedError::Status { status: 500 }),
