@@ -7,6 +7,10 @@
 //!
 //! @joestump 12/29/2026 - Added protobuf decoding for senders that use
 //!   OTLP/HTTP with application/x-protobuf.
+//!
+//! @joestump-agent 12/30/2026 - Added with issue #5: the span kind crosses
+//!   from the protobuf message into the shared shape, so both encodings
+//!   carry it into the run's facts.
 use std::sync::Arc;
 
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
@@ -60,6 +64,9 @@ fn span(span: Span) -> SpanRecord {
         span_id: hex(&span.span_id),
         parent_span_id: hex(&span.parent_span_id),
         name: Some(span.name),
+        // proto3 sends the default enum value as absent, as it sends an
+        // unset field: kind 0 is no kind at all.
+        kind: (span.kind != 0).then(|| span.kind.to_string()),
         start_time_unix_nano: Some(span.start_time_unix_nano.to_string()),
         end_time_unix_nano: Some(span.end_time_unix_nano.to_string()),
         status: span.status.map(|status| WireStatus {

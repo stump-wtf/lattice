@@ -863,6 +863,7 @@ fn every_property_the_store_writes_is_on_the_allowlist() {
         span_keys,
         [
             "end_ns",
+            "kind",
             "message_content",
             "name",
             "ordinal",
@@ -877,10 +878,185 @@ fn every_property_the_store_writes_is_on_the_allowlist() {
         run_keys,
         [
             "created_at",
+            "harness",
+            "span_count",
+            "span_kinds",
             "task_outcome",
             "telemetry_error",
             "trace_id",
             "writer_name",
         ]
     );
+}
+
+/// A harness trace as an agent runtime sends it: a request span, a model
+/// span carrying the model and its token usage, and a tool span carrying an
+/// error type. One resource, so one harness.
+fn harness_export() -> Vec<u8> {
+    serde_json::json!({
+        "resourceSpans": [{
+            "resource": {"attributes": [
+                {"key": "service.name", "value": {"stringValue": "crush"}},
+                {"key": "lattice.eval.agent", "value": {"stringValue": "crush"}},
+            ]},
+            "scopeSpans": [{"spans": [
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "0102030405060708",
+                    "name": "request",
+                    "kind": 2,
+                    "startTimeUnixNano": "100",
+                    "endTimeUnixNano": "900",
+                    "attributes": [
+                        {"key": "lattice.eval.task_outcome", "value": {"stringValue": "success"}},
+                        {"key": "lattice.eval.run_id", "value": {"stringValue": "run-7"}},
+                    ],
+                },
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "1112131415161718",
+                    "parentSpanId": "0102030405060708",
+                    "name": "chat gpt-5",
+                    "kind": 3,
+                    "startTimeUnixNano": "120",
+                    "endTimeUnixNano": "800",
+                    "attributes": [
+                        {"key": "gen_ai.request.model", "value": {"stringValue": "gpt-5"}},
+                        {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "100"}},
+                        {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "25"}},
+                        {"key": "gen_ai.usage.total_tokens", "value": {"intValue": "125"}},
+                    ],
+                },
+                {
+                    "traceId": "0102030405060708090a0b0c0d0e0f10",
+                    "spanId": "2112131415161718",
+                    "parentSpanId": "0102030405060708",
+                    "name": "tool.call",
+                    "kind": 1,
+                    "startTimeUnixNano": "110",
+                    "endTimeUnixNano": "150",
+                    "attributes": [
+                        {"key": "error.type", "value": {"stringValue": "TimeoutError"}},
+                    ],
+                },
+            ]}],
+        }],
+    })
+    .to_string()
+    .into_bytes()
+}
+
+#[test]
+fn a_harness_trace_folds_its_spans_into_one_run() {
+    let store = Store::open(None).unwrap();
+    let decoded = otel::decode(&harness_export()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    assert_eq!(traces.len(), 1);
+    let first = store.write_trace(&traces[0], None).unwrap();
+    assert_eq!(first.written, 5, "an agent, a run and three spans");
+    let runs = store
+        .query(
+            "MATCH (r:Run) RETURN r.trace_id, r.model, r.harness, r.task_outcome, r.run_id, \
+             r.error_type, r.duration_ns, r.span_count, r.span_kinds, \
+             r.tokens_input, r.tokens_output, r.tokens_total",
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0],
+        [
+            "0102030405060708090a0b0c0d0e0f10",
+            "gpt-5",
+            "crush",
+            "success",
+            "run-7",
+            "TimeoutError",
+            "800",
+            "3",
+            r#"{"client":1,"internal":1,"server":1}"#,
+            "100",
+            "25",
+            "125",
+        ]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn a_repeat_export_updates_the_run_in_place() {
+    let store = Store::open(None).unwrap();
+    let decoded = otel::decode(&harness_export()).unwrap();
+    let traces = otel::group(&decoded, &Config::default().eval);
+    let first = store.write_trace(&traces[0], None).unwrap();
+    let again = store.write_trace(&traces[0], None).unwrap();
+    assert_eq!(first.written, 5);
+    assert_eq!(again.written, 0, "a repeat creates nothing new");
+    assert_eq!(again.duplicates, 3, "every span is a duplicate");
+    let counts = store.query("MATCH (r:Run) RETURN count(r)").unwrap();
+    assert_eq!(counts, [["1"]], "one run, updated in place");
+    let facts = store
+        .query("MATCH (r:Run) RETURN r.span_count, r.span_kinds, r.tokens_total, r.duration_ns")
+        .unwrap();
+    assert_eq!(
+        facts,
+        [["3", r#"{"client":1,"internal":1,"server":1}"#, "125", "800"]]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn a_split_trace_keeps_the_facts_of_every_export() {
+    // The model and tool spans arrive first, the root last; neither export
+    // undoes what the other carried.
+    let store = Store::open(None).unwrap();
+    let export_a = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"crush"}}]},"scopeSpans":[{"spans":[
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"chat gpt-5","kind":3,"startTimeUnixNano":"120","endTimeUnixNano":"800","attributes":[
+            {"key":"gen_ai.request.model","value":{"stringValue":"gpt-5"}},
+            {"key":"gen_ai.usage.input_tokens","value":{"intValue":"100"}},
+            {"key":"gen_ai.usage.output_tokens","value":{"intValue":"25"}}
+        ]},
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"2112131415161718","parentSpanId":"0102030405060708","name":"tool.call","kind":1,"startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[
+            {"key":"error.type","value":{"stringValue":"TimeoutError"}}
+        ]}
+    ]}]}]}"#;
+    let export_b = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"request","kind":2,"startTimeUnixNano":"100","endTimeUnixNano":"900"}
+    ]}]}]}"#;
+    for body in [export_a, export_b] {
+        let decoded = otel::decode(body.as_bytes()).unwrap();
+        for trace in otel::group(&decoded, &Config::default().eval) {
+            store.write_trace(&trace, None).unwrap();
+        }
+    }
+    let runs = store
+        .query(
+            "MATCH (r:Run) RETURN r.model, r.harness, r.error_type, \
+             r.tokens_input, r.tokens_output, r.tokens_total, \
+             r.duration_ns, r.span_count, r.span_kinds",
+        )
+        .unwrap();
+    assert_eq!(
+        runs,
+        [[
+            "gpt-5",
+            "crush",
+            "TimeoutError",
+            "100",
+            "25",
+            "125",
+            "800",
+            "3",
+            r#"{"client":1,"internal":1,"server":1}"#,
+        ]]
+    );
+    store.close().unwrap();
+}
+
+#[test]
+fn the_span_kind_names_cover_the_otlp_values() {
+    assert_eq!(otel::span_kind_name(Some("2")), "server");
+    assert_eq!(otel::span_kind_name(Some("SPAN_KIND_CLIENT")), "client");
+    assert_eq!(otel::span_kind_name(Some("producer")), "producer");
+    assert_eq!(otel::span_kind_name(None), "unspecified");
+    assert_eq!(otel::span_kind_name(Some("9")), "unspecified");
 }

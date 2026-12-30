@@ -33,7 +33,7 @@ fn sample_json() -> Vec<u8> {
             "scopeSpans": [{
                 "scope": {"name": "agent"},
                 "spans": [{
-                    "traceId": TRACE, "spanId": ROOT, "name": "agent.run",
+                    "traceId": TRACE, "spanId": ROOT, "name": "agent.run", "kind": 2,
                     "startTimeUnixNano": "100", "endTimeUnixNano": "900",
                     "status": {"code": 0},
                     "attributes": [
@@ -90,6 +90,7 @@ fn sample_proto() -> ExportTraceServiceRequest {
                         trace_id: bytes(TRACE),
                         span_id: bytes(ROOT),
                         name: "agent.run".into(),
+                        kind: 2,
                         start_time_unix_nano: 100,
                         end_time_unix_nano: 900,
                         status: Some(Status {
