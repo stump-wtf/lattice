@@ -22,12 +22,18 @@
 //! @joestump 1/1/2027 - Added with issue #24: `show` and `similar` take
 //!   `--url`, so they read a run back over HTTP from a running server instead
 //!   of opening the data directory, which serve holds while it runs.
+//!
+//! @joestump 01/01/2027 - Added with issue #25: `serve` sweeps every run the
+//!   graph holds without a vector once at startup — the retry for a run whose
+//!   embedding failed — and `lattice embed` runs that sweep on demand, with
+//!   `--all` re-embedding every run.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use lattice_shell::config::Config;
+use lattice_shell::embedding::Embedder;
 use lattice_shell::error::{ConfigError, Error};
 use lattice_shell::http::{self, App};
 use lattice_shell::store::Store;
@@ -98,6 +104,15 @@ enum Command {
         /// How many runs to return
         #[arg(long, default_value_t = 10)]
         limit: usize,
+    },
+    /// Embed runs that carry no vector, or every run with --all
+    Embed {
+        /// Engram data directory [env: LATTICE_DB__PATH]
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Re-embed every run, not only those without a vector
+        #[arg(long)]
+        all: bool,
     },
 }
 
@@ -207,6 +222,15 @@ async fn main() -> ExitCode {
                 Err(error) => pipe(error),
             }
         }
+        Command::Embed { data_dir, all } => {
+            if let Some(data_dir) = data_dir {
+                config.db.path = Some(data_dir);
+            }
+            match embed(config, all).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(error),
+            }
+        }
         Command::Serve { listen, data_dir } => {
             if let Some(listen) = listen {
                 config.listen = listen;
@@ -251,10 +275,58 @@ async fn run(config: Config) -> Result<(), Error> {
             message: error.to_string(),
         },
     })?;
+    // The retry for runs whose embedding failed while the endpoint was down:
+    // the sweep runs beside serving, so a slow or dead endpoint does not
+    // hold the listener up. Only runs without a vector are retried, and an
+    // unchanged run is skipped by the hash, so the sweep is cheap when it
+    // has nothing to do.
+    if let Some(embedder) = app.embedder().cloned() {
+        let store = app.store.clone();
+        let stop = app.stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                sweep = http::sweep(&store, &embedder, false) => match sweep {
+                    Ok(sweep) => tracing::info!(
+                        embedded = sweep.embedded,
+                        skipped = sweep.skipped,
+                        failed = sweep.failed,
+                        vectorless = sweep.vectorless,
+                        "startup embedding sweep"
+                    ),
+                    Err(error) => tracing::warn!(error = %error, "startup embedding sweep failed"),
+                },
+                _ = stop.cancelled() => {}
+            }
+        });
+    }
     let result = http::serve(listener, app.clone(), Box::pin(signal)).await;
     let close = app.store.close().map_err(Error::Database);
     result.map_err(|_| Error::Listen("accept".to_string()))?;
     close?;
+    Ok(())
+}
+
+/// Embeds the runs the graph holds without a vector — or every run, with
+/// `all` — and prints what the sweep did. The sweep is the retry path for a
+/// run whose embedding failed: the run was kept, only its vector is missing.
+async fn embed(config: Config, all: bool) -> Result<(), Error> {
+    let embedder = Embedder::from_config(&config.embedding).map_err(|error| Error::Config {
+        source: ConfigError::Invalid {
+            setting: "embedding",
+            message: error.to_string(),
+        },
+    })?;
+    let Some(embedder) = embedder else {
+        eprintln!("lattice: no embedding endpoint is configured");
+        return Ok(());
+    };
+    let store = Store::open(config.db.path.as_deref())?;
+    let sweep = http::sweep(&store, &embedder, all).await?;
+    store.close().map_err(Error::Database)?;
+    println!(
+        "embedded {} skipped {} failed {} vectorless {}",
+        sweep.embedded, sweep.skipped, sweep.failed, sweep.vectorless
+    );
     Ok(())
 }
 
