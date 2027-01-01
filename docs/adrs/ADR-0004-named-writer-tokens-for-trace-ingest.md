@@ -76,6 +76,19 @@ roles or per-writer permissions.
 * Bad, because rotation is a configuration change and restart, not an online
   operation.
 
+## Amendment: the reader role (issue #24)
+
+Engram locks its data directory for the lifetime of `serve`, so the CLI's
+`show` and `similar` cannot open it while the receiver runs. This amendment
+adds a reader credential — a bearer token distinct from the writer tokens,
+seeded at startup like them — and two read routes, `GET /v1/runs/{trace}` and
+`GET /v1/runs/{trace}/similar`, that answer with the run's attributes. The read
+routes accept the reader token and refuse a writer token, so the write and read
+paths stay separable without a second process; `lattice show` and `similar`
+take `--url` to call them. This revisits the earlier stance that a reader API
+is deliberately not built: it is now built, as one decision, inside the same
+receiver.
+
 ## Pros and Cons of the Options
 
 ### No authentication on a private network
