@@ -45,13 +45,27 @@ pub struct Config {
 
 /// Named bearer tokens for the trace receiver. An empty list is valid on a
 /// loopback listen address; the server refuses a non-loopback address without
-/// at least one token.
+/// at least one token. The reader token is a distinct secret that opens the
+/// read routes; it is not one of the writer tokens.
 // Governing: ADR-0004, REQ-001, REQ-002
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Auth {
     /// Writer tokens, each with a name and a secret value.
     pub writer_tokens: Vec<WriterToken>,
+    /// The bearer token the read routes accept, distinct from every writer
+    /// token. Unset means the read routes refuse. Never printed.
+    #[serde(serialize_with = "redact")]
+    pub reader_token: Option<String>,
+}
+
+impl std::fmt::Debug for Auth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Auth")
+            .field("writer_tokens", &self.writer_tokens)
+            .field("reader_token", &self.reader_token.as_ref().map(|_| "***"))
+            .finish()
+    }
 }
 
 /// One writer token. The name is attribution, not a role: any valid token may
@@ -269,6 +283,9 @@ impl Config {
                     },
                 })?;
         }
+        if let Some(value) = pick(&env, "AUTH__READER_TOKEN")? {
+            config.auth.reader_token = Some(value);
+        }
         config.validate()?;
         Ok(config)
     }
@@ -295,6 +312,16 @@ impl Config {
                     },
                 });
             }
+        }
+        if let Some(value) = self.auth.reader_token.as_deref()
+            && value.trim().is_empty()
+        {
+            return Err(Error::Config {
+                source: ConfigError::Invalid {
+                    setting: "auth.reader_token",
+                    message: "the reader token needs a non-empty value".to_string(),
+                },
+            });
         }
         Ok(())
     }
@@ -501,6 +528,7 @@ mod tests {
                     name: "alpha".to_string(),
                     value: "raw-secret-token".to_string(),
                 }],
+                reader_token: None,
             },
             ..Config::default()
         };
@@ -721,5 +749,69 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(config.eval.outcome_attribute, "x.y");
         assert_eq!(config.listen, "127.0.0.1:4318");
+    }
+
+    #[test]
+    fn the_reader_token_is_unset_by_default() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config.auth.reader_token, None);
+    }
+
+    #[test]
+    fn the_reader_token_is_set_by_environment_and_file() {
+        let env = |name: &str| match name {
+            "LATTICE_AUTH__READER_TOKEN" => Some("raw-reader-token".to_string()),
+            _ => None,
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(
+            config.auth.reader_token.as_deref(),
+            Some("raw-reader-token")
+        );
+
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("reader.toml");
+        std::fs::write(&path, "[auth]\nreader_token = \"file-reader-token\"\n").unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(
+            config.auth.reader_token.as_deref(),
+            Some("file-reader-token")
+        );
+    }
+
+    #[test]
+    fn the_reader_token_value_is_never_printed() {
+        let config = Config {
+            auth: Auth {
+                writer_tokens: vec![WriterToken {
+                    name: "alpha".to_string(),
+                    value: "raw-writer-token".to_string(),
+                }],
+                reader_token: Some("raw-reader-token".to_string()),
+            },
+            ..Config::default()
+        };
+        let debug = format!("{config:?}");
+        let toml = toml::to_string(&config).unwrap();
+        assert!(!debug.contains("raw-reader-token"), "{debug}");
+        assert!(!toml.contains("raw-reader-token"), "{toml}");
+        assert!(toml.contains("***"), "{toml}");
+        assert!(toml.contains("alpha"), "{toml}");
+    }
+
+    #[test]
+    fn an_empty_reader_token_is_refused_without_echoing_it() {
+        let dir =
+            std::env::temp_dir().join(format!("lattice-cfg-empty-reader-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("empty-reader.toml");
+        std::fs::write(&path, "[auth]\nreader_token = \"   \"\n").unwrap();
+        let error = Config::resolve(Some(&path), no_env).unwrap_err();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let text = format!("{error} {error:?}");
+        assert!(matches!(error, Error::Config { .. }), "{text}");
+        assert!(text.contains("auth.reader_token"), "{text}");
     }
 }
