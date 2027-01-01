@@ -81,14 +81,21 @@ operator deletes the data directory.
 `LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of
 `{"name":...,"value":...}` objects. Each token needs a non-empty name and
 value, and names and values must be unique; a duplicate is refused at startup
-without echoing the value. Token values are secrets and print as `"***"`. With
+without echoing the value. `auth.reader_token`
+(`LATTICE_AUTH__READER_TOKEN`) is the one credential the read routes take; it
+needs a non-empty value distinct from every writer token, and unset closes the
+read routes. Token values are secrets and print as `"***"`. With
 no token configured, `serve` refuses a non-loopback listen address at startup;
 `check-config` still accepts that configuration.
 
-Every route except `/healthz` requires `Authorization: Bearer <token>`
-matching a configured writer token. A missing or wrong token is refused with
+`POST /v1/traces` requires `Authorization: Bearer <token>` matching a
+configured writer token, and `GET /v1/runs/{trace}` with its `/similar` form
+require the reader token and refuse a writer one. `/healthz` is public. A
+missing or wrong token is refused with
 `401` before the body is read. Accepted exports are attributed by token name
-on the `ingested` log line and as `Run.writer_name`.
+on the `ingested` log line and as `Run.writer_name`. `lattice show` and
+`similar` take `--url` and `--token` to read through a running server, which
+is how a run is read back while `serve` holds the data directory.
 
 ## Tests
 
