@@ -52,6 +52,7 @@ and parse it:
 | `scrub` | what in this content must be removed | `guard` or `generative` |
 | `security` | is this trace a security issue | `typed-decision` or `guard` |
 | `judge` | did this run do its task well | `generative` or `typed-decision` |
+| `extract` | which entities, relations and memories does this content state (ADR-0008) | `generative` |
 
 | Kind | Call shape | Example |
 |---|---|---|
@@ -85,15 +86,20 @@ Scrubbing runs in a fixed order, and the core decides:
    600-odd rules, Betterleaks TOML accepted for extras) with live validation
    **off**: a telemetry sink never sends a found credential to its provider
    to check it. Personal data (names, emails, phone numbers) goes through a
-   Presidio analyzer and anonymizer sidecar over REST when one is configured.
-   Lattice maintains no secret patterns of its own.
+   Presidio analyzer and anonymizer sidecar over REST when one is configured,
+   but only where content leaves its namespace (ADR-0009): inside one
+   owner's namespace it is the point. Lattice maintains no secret patterns
+   of its own.
 2. **Then the `scrub` role**, over what is left: the context-dependent leaks
    no pattern matches, such as a password written out in prose.
 3. **The core rules.** `lattice-decision-core` gets a servable predicate,
    proved like the promotion gate: content is servable only when the
-   deterministic pass ran, the scrub role answered clean, and the run's
-   outcome is `success`. A timeout, an open breaker or an unparseable answer
-   is "not clean". Nothing is ever served because a model was down.
+   deterministic pass ran, the scrub role answered clean, and its source
+   qualifies. A run qualifies when its outcome is `success`; a file
+   (ADR-0008) has no outcome, so a memory extracted from one qualifies when
+   its extraction confidence meets the configured threshold or its owner
+   confirmed it. A timeout, an open breaker or an unparseable answer is "not
+   clean". Nothing is ever served because a model was down.
 
 A role with `egress = "hosted"` receives content only after step 1, and
 `check-config` prints which roles send content off the fleet.
