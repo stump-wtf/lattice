@@ -323,6 +323,24 @@ impl Config {
                 },
             });
         }
+        // The read routes accept the reader credential and refuse a writer one,
+        // which is only a separation while the two secrets differ. Reusing a
+        // writer token as the reader token quietly opens the read routes to
+        // every writer.
+        if let Some(value) = self.auth.reader_token.as_deref()
+            && self
+                .auth
+                .writer_tokens
+                .iter()
+                .any(|token| token.value.trim() == value.trim())
+        {
+            return Err(Error::Config {
+                source: ConfigError::Invalid {
+                    setting: "auth.reader_token",
+                    message: "the reader token must differ from every writer token".to_string(),
+                },
+            });
+        }
         Ok(())
     }
 
@@ -813,5 +831,21 @@ mod tests {
         let text = format!("{error} {error:?}");
         assert!(matches!(error, Error::Config { .. }), "{text}");
         assert!(text.contains("auth.reader_token"), "{text}");
+    }
+
+    #[test]
+    fn a_reader_token_reused_from_a_writer_is_refused() {
+        let env = |name: &str| match name {
+            "LATTICE_AUTH__WRITER_TOKENS" => {
+                Some(r#"[{"name":"alpha","value":"shared-secret"}]"#.to_string())
+            }
+            "LATTICE_AUTH__READER_TOKEN" => Some("shared-secret".to_string()),
+            _ => None,
+        };
+        let error = Config::resolve(None, env).unwrap_err();
+        let text = format!("{error} {error:?}");
+        assert!(matches!(error, Error::Config { .. }), "{text}");
+        assert!(text.contains("auth.reader_token"), "{text}");
+        assert!(!text.contains("shared-secret"), "{text}");
     }
 }
