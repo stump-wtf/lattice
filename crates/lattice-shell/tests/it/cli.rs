@@ -548,6 +548,110 @@ fn similar_prints_nearest_runs_with_score_and_trace_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn show_and_similar_read_over_http_from_a_running_server() {
+    // Build an app with a writer and a reader token, write two runs with
+    // vectors into its store, then serve it. The CLI reads over HTTP the way
+    // an operator would when serve holds the data directory.
+    let app = super::common::app_with_reader();
+    let export = |trace: &str, error: &str| {
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"crush"}}}}]}},"scopeSpans":[{{"spans":[
+                {{"traceId":"{trace}","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900","attributes":[{{"key":"lattice.eval.run_id","value":{{"stringValue":"run-{trace}"}}}},{{"key":"lattice.eval.task_outcome","value":{{"stringValue":"success"}}}}]}},
+                {{"traceId":"{trace}","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[{{"key":"error.type","value":{{"stringValue":"{error}"}}}}]}}
+            ]}}]}}]}}"#
+        )
+    };
+    const QUERY: &str = "0102030405060708090a0b0c0d0e0f10";
+    const NEAR: &str = "ff02030405060708090a0b0c0d0e0f10";
+    for (trace, error) in [(QUERY, "timeout"), (NEAR, "timeout")] {
+        let decoded = lattice_shell::otel::decode(export(trace, error).as_bytes()).unwrap();
+        for grouped in lattice_shell::otel::group(&decoded, &Default::default()) {
+            app.store.write_trace(&grouped, None).unwrap();
+        }
+    }
+    app.store
+        .query(
+            "MATCH (r:Run {trace_id: '0102030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [1.0, 0.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    app.store
+        .query(
+            "MATCH (r:Run {trace_id: 'ff02030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [0.9, 0.1, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    let server = super::common::start_with(app).await;
+    let url = format!("http://{}", server.addr);
+
+    // show over HTTP: TSV is trace_id, run_id and task_outcome.
+    let show = lattice(&[
+        "show",
+        QUERY,
+        "--url",
+        &url,
+        "--token",
+        super::common::READER_TOKEN,
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(
+        show.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&show.stderr)
+    );
+    let text = String::from_utf8_lossy(&show.stdout);
+    assert!(text.starts_with(QUERY), "{text}");
+    assert!(text.contains(&format!("run-{QUERY}")), "{text}");
+    assert!(text.contains("success"), "{text}");
+
+    // similar over HTTP: trace_id and score, nearest first.
+    let similar = lattice(&[
+        "similar",
+        QUERY,
+        "--url",
+        &url,
+        "--token",
+        super::common::READER_TOKEN,
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(
+        similar.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&similar.stderr)
+    );
+    let text = String::from_utf8_lossy(&similar.stdout);
+    let rows: Vec<Vec<&str>> = text
+        .lines()
+        .map(|line| line.split('\t').collect())
+        .collect();
+    assert_eq!(rows.len(), 2, "{text}");
+    assert_eq!(rows[0][0], QUERY, "{text}");
+
+    // show --json over HTTP returns the run object.
+    let json = lattice(&[
+        "show",
+        QUERY,
+        "--url",
+        &url,
+        "--token",
+        super::common::READER_TOKEN,
+        "--json",
+    ])
+    .output()
+    .unwrap();
+    assert_eq!(json.status.code(), Some(0));
+    let value: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(value["trace_id"], QUERY, "{value}");
+
+    server.stop().await;
+}
+
 #[test]
 fn help_text_is_stable() {
     let out = run(&["--help"]);

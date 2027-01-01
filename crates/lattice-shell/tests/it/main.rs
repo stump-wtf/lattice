@@ -36,6 +36,8 @@ mod common {
     /// The writer name and token the default test app accepts.
     pub const WRITER: &str = "test-writer";
     pub const TOKEN: &str = "test-writer-token";
+    /// The reader token the read routes accept, distinct from `TOKEN`.
+    pub const READER_TOKEN: &str = "test-reader-token";
 
     /// An `App` over an in-memory database and one writer token.
     pub fn app() -> App {
@@ -58,6 +60,18 @@ mod common {
                 value: (*value).to_string(),
             })
             .collect();
+        App::new(config, Store::open(None).unwrap()).unwrap()
+    }
+
+    /// An `App` with one writer token and the reader token, so the write and
+    /// read paths can be exercised against the same app.
+    pub fn app_with_reader() -> App {
+        let mut config = Config::default();
+        config.auth.writer_tokens = vec![WriterToken {
+            name: WRITER.to_string(),
+            value: TOKEN.to_string(),
+        }];
+        config.auth.reader_token = Some(READER_TOKEN.to_string());
         App::new(config, Store::open(None).unwrap()).unwrap()
     }
 
@@ -102,13 +116,19 @@ mod common {
     }
 
     pub async fn start() -> Server {
+        start_with(app()).await
+    }
+
+    /// A running server over a given `App`. Binds port 0 and runs the
+    /// production `serve`.
+    pub async fn start_with(app: App) -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = CancellationToken::new();
         let signal_stop = stop.clone();
         let handle = tokio::spawn(async move {
             let signal = async move { signal_stop.cancelled().await };
-            let _ = lattice_shell::http::serve(listener, app(), Box::pin(signal)).await;
+            let _ = lattice_shell::http::serve(listener, app, Box::pin(signal)).await;
         });
         Server { addr, stop, handle }
     }
