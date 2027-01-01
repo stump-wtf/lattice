@@ -18,6 +18,10 @@
 //!   runs the graph's hybrid search over the run's own vector and text and
 //!   prints the nearest runs, so a trajectory can be found by what it looks
 //!   like, not only by its identifier.
+//!
+//! @joestump 1/1/2027 - Added with issue #24: `show` and `similar` take
+//!   `--url`, so they read a run back over HTTP from a running server instead
+//!   of opening the data directory, which serve holds while it runs.
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -63,6 +67,13 @@ enum Command {
         /// Engram data directory [env: LATTICE_DB__PATH]
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Base URL of a running server; read over HTTP instead of opening
+        /// the data directory, which serve holds while it runs
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Reader token to present to the server [env: LATTICE_AUTH__READER_TOKEN]
+        #[arg(long)]
+        token: Option<String>,
         /// Print JSON instead of TSV
         #[arg(long)]
         json: bool,
@@ -74,6 +85,13 @@ enum Command {
         /// Engram data directory [env: LATTICE_DB__PATH]
         #[arg(long)]
         data_dir: Option<PathBuf>,
+        /// Base URL of a running server; read over HTTP instead of opening
+        /// the data directory, which serve holds while it runs
+        #[arg(long, value_name = "URL")]
+        url: Option<String>,
+        /// Reader token to present to the server [env: LATTICE_AUTH__READER_TOKEN]
+        #[arg(long)]
+        token: Option<String>,
         /// Print JSON instead of TSV
         #[arg(long)]
         json: bool,
@@ -115,62 +133,78 @@ async fn main() -> ExitCode {
         Command::Show {
             trace,
             data_dir,
+            url,
+            token,
             json,
         } => {
-            let Some(path) = data_dir.or(config.db.path) else {
-                return fail(Error::NoDatabase);
-            };
-            let store = match Store::open(Some(&path)) {
-                Ok(store) => store,
-                Err(error) => return fail(Error::Database(error)),
-            };
-            match show(&store, &trace, json) {
-                Ok(text) => {
-                    let code = if let Err(error) = emit(&text) {
-                        pipe(error)
-                    } else {
-                        ExitCode::SUCCESS
-                    };
-                    if let Err(error) = store.close() {
-                        return fail(Error::Database(error));
+            let reader = token.or_else(|| config.auth.reader_token.clone());
+            let text = if let Some(url) = url {
+                match show_over_http(&url, &trace, reader.as_deref(), json).await {
+                    Ok(text) => text,
+                    Err(error) => return fail(error),
+                }
+            } else {
+                let Some(path) = data_dir.or(config.db.path) else {
+                    return fail(Error::NoDatabase);
+                };
+                let store = match Store::open(Some(&path)) {
+                    Ok(store) => store,
+                    Err(error) => return fail(Error::Database(error)),
+                };
+                let text = match show(&store, &trace, json) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let _ = store.close();
+                        return fail(error);
                     }
-                    code
+                };
+                if let Err(error) = store.close() {
+                    return fail(Error::Database(error));
                 }
-                Err(error) => {
-                    let _ = store.close();
-                    return fail(error);
-                }
+                text
+            };
+            match emit(&text) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => pipe(error),
             }
         }
         Command::Similar {
             trace,
             data_dir,
+            url,
+            token,
             json,
             limit,
         } => {
-            let Some(path) = data_dir.or(config.db.path) else {
-                return fail(Error::NoDatabase);
-            };
-            let store = match Store::open(Some(&path)) {
-                Ok(store) => store,
-                Err(error) => return fail(Error::Database(error)),
-            };
-            match similar(&store, &trace, limit, json) {
-                Ok(text) => {
-                    let code = if let Err(error) = emit(&text) {
-                        pipe(error)
-                    } else {
-                        ExitCode::SUCCESS
-                    };
-                    if let Err(error) = store.close() {
-                        return fail(Error::Database(error));
+            let reader = token.or_else(|| config.auth.reader_token.clone());
+            let text = if let Some(url) = url {
+                match similar_over_http(&url, &trace, limit, reader.as_deref(), json).await {
+                    Ok(text) => text,
+                    Err(error) => return fail(error),
+                }
+            } else {
+                let Some(path) = data_dir.or(config.db.path) else {
+                    return fail(Error::NoDatabase);
+                };
+                let store = match Store::open(Some(&path)) {
+                    Ok(store) => store,
+                    Err(error) => return fail(Error::Database(error)),
+                };
+                let text = match similar(&store, &trace, limit, json) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let _ = store.close();
+                        return fail(error);
                     }
-                    code
+                };
+                if let Err(error) = store.close() {
+                    return fail(Error::Database(error));
                 }
-                Err(error) => {
-                    let _ = store.close();
-                    return fail(error);
-                }
+                text
+            };
+            match emit(&text) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => pipe(error),
             }
         }
         Command::Serve { listen, data_dir } => {
@@ -340,6 +374,107 @@ fn similar(store: &Store, trace: &str, limit: usize, json: bool) -> Result<Strin
     for row in rows {
         out.push_str(&row.join("\t"));
         out.push('\n');
+    }
+    Ok(out)
+}
+
+/// GETs a URL with an optional bearer token and returns the parsed JSON body.
+/// A non-success status surfaces the error envelope's message, so an operator
+/// sees why the read was refused.
+async fn get_json(url: &str, token: Option<&str>) -> Result<serde_json::Value, Error> {
+    // A little past the server's own request timeout, so a stuck read is
+    // answered by the server's envelope rather than hanging the CLI.
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(35))
+        .build()
+        .map_err(|error| Error::Search(error.to_string()))?;
+    let mut request = client.get(url);
+    if let Some(token) = token {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| Error::Search(error.to_string()))?;
+    let status = response.status();
+    let value: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|error| Error::Search(error.to_string()))?;
+    if !status.is_success() {
+        let message = value
+            .pointer("/error/message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("the server refused the read");
+        return Err(Error::Search(message.to_string()));
+    }
+    Ok(value)
+}
+
+/// Reads one run over HTTP and renders it as TSV or JSON, the shape the
+/// data-directory path produces: `trace_id`, `run_id` and `task_outcome`.
+async fn show_over_http(
+    url: &str,
+    trace: &str,
+    token: Option<&str>,
+    json: bool,
+) -> Result<String, Error> {
+    let url = format!("{}/v1/runs/{trace}", url.trim_end_matches('/'));
+    let value = get_json(&url, token).await?;
+    if json {
+        return serde_json::to_string_pretty(&value)
+            .map_err(|error| Error::InvalidEvaluation(error.to_string()));
+    }
+    let cell = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+    };
+    Ok(format!(
+        "{}\t{}\t{}\n",
+        cell("trace_id"),
+        cell("run_id"),
+        cell("task_outcome")
+    ))
+}
+
+/// Finds the runs nearest one trace over HTTP and renders them as TSV or
+/// JSON, the shape the data-directory path produces: `trace_id` and `score`,
+/// nearest first.
+async fn similar_over_http(
+    url: &str,
+    trace: &str,
+    limit: usize,
+    token: Option<&str>,
+    json: bool,
+) -> Result<String, Error> {
+    let url = format!(
+        "{}/v1/runs/{trace}/similar?limit={limit}",
+        url.trim_end_matches('/')
+    );
+    let value = get_json(&url, token).await?;
+    let runs = value
+        .get("runs")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!([]));
+    if json {
+        return serde_json::to_string_pretty(&runs)
+            .map_err(|error| Error::InvalidEvaluation(error.to_string()));
+    }
+    let mut out = String::new();
+    if let Some(rows) = runs.as_array() {
+        for row in rows {
+            let trace_id = row
+                .get("trace_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let score = row
+                .get("score")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            out.push_str(&format!("{trace_id}\t{score}\n"));
+        }
     }
     Ok(out)
 }

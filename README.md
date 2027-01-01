@@ -63,16 +63,21 @@ make build
 ./target/debug/lattice serve --data-dir ./data
 ./target/debug/lattice show --data-dir ./data 0102030405060708090a0b0c0d0e0f10
 ./target/debug/lattice similar --data-dir ./data 0102030405060708090a0b0c0d0e0f10
+./target/debug/lattice show --url http://127.0.0.1:4318 0102030405060708090a0b0c0d0e0f10
 ```
 
-One process owns the data directory at a time, so stop `serve` before `show`.
+One process owns the data directory at a time, so stop `serve` before `show`,
+or read through the running server with `--url` instead.
 
-The receiver listens on `127.0.0.1:4318`. Every route except `/healthz`
-requires `Authorization: Bearer <token>` matching one of the configured
-writer tokens; `/healthz` stays public for liveness probes. A missing or wrong
-token is refused with `401` before the body is read. With no writer token
-configured, `serve` refuses a non-loopback listen address at startup;
-`check-config` still accepts that configuration. Every wait is bounded:
+The receiver listens on `127.0.0.1:4318`. `POST /v1/traces` requires
+`Authorization: Bearer <token>` matching one of the configured writer tokens.
+The read routes, `GET /v1/runs/{trace}` and `GET /v1/runs/{trace}/similar`,
+require the separate `auth.reader_token` and refuse a writer token; a writer
+who needs to read runs back needs the reader credential too. `/healthz` stays
+public for liveness probes. A missing or wrong token is refused with `401`
+before the body is read. With no writer token configured, `serve` refuses a
+non-loopback listen address at startup; `check-config` still accepts that
+configuration. Every wait is bounded:
 
 | Limit | Value | Why |
 |---|---|---|
@@ -80,6 +85,8 @@ configured, `serve` refuses a non-loopback listen address at startup;
 | Request timeout | 30 s | answers 503, and does not cut a streaming body |
 | Body | 8 MiB | one request cannot grow the process without bound |
 | Database write | 10 s | Engram's session blocks; it runs on a blocking task |
+| Database read | 10 s | the same, for the two read routes |
+| Similar limit | 100 | one query parameter cannot ask the graph to fuse everything |
 | Drain after SIGTERM | 8 s | Docker kills a container 10 s after asking |
 
 Read a run back with `lattice show --data-dir <dir> <trace-id>`, or `--json`.
@@ -87,6 +94,12 @@ Find the runs nearest one with `lattice similar --data-dir <dir> <trace-id>`,
 nearest first by the graph's hybrid search over the run's vector and text;
 `--limit` (default 10) bounds the result, `--json` prints it as for `show`.
 An unknown trace and a run with no vector are errors, not an empty list.
+
+Either command reads from a running server instead of the data directory by
+taking `--url <URL>` and `--token <TOKEN>`, or the token from
+`LATTICE_AUTH__READER_TOKEN`. The TSV stays the same either way; over HTTP
+`show --json` answers with one object holding every attribute the run carries,
+where the data-directory path answers with an array of the three TSV columns.
 
 Point an OpenTelemetry SDK's OTLP/HTTP exporter at it. Both encodings are
 accepted at `POST /v1/traces`: `application/json` and `application/x-protobuf`.
@@ -124,6 +137,23 @@ non-empty name and value, and names and values must be unique; a duplicate is
 refused at startup without echoing the value. The name is attribution, not a
 role: any valid token may write traces. Accepted exports log the writer name
 and store it as `Run.writer_name`. Token values are never logged or printed.
+
+The read routes take one reader credential instead of a named list:
+
+```toml
+[auth]
+reader_token = "replace-with-another-secret"
+```
+
+```sh
+LATTICE_AUTH__READER_TOKEN='replace-with-another-secret'
+```
+
+Unset means the read routes refuse everything. The reader token needs a
+non-empty value and must differ from every writer token, or startup fails
+without echoing either; that is what keeps a writer from reading runs back with
+the credential it already has. A reader carries no name, because reading is not
+attributed.
 
 A run is marked with three attributes, all configurable: the agent
 (`lattice.eval.agent`), the run (`lattice.eval.run_id`) and the task
@@ -191,12 +221,14 @@ Layered, each layer overriding the one before:
    `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`,
    `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
    `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
-   `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_OTEL__MESSAGE_CONTENT`.
+   `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
+   `LATTICE_OTEL__MESSAGE_CONTENT`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
 resolved configuration with `lattice check-config`; it prints the
-embedding key and every writer token value as `"***"`, never as itself.
+embedding key, every writer token value and the reader token value as
+`"***"`, never as itself.
 `LATTICE_AUTH__WRITER_TOKENS` is a JSON array of `{"name":...,"value":...}`
 objects and overrides the file's `auth.writer_tokens` list.
 

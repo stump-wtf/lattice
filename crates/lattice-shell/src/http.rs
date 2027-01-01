@@ -25,19 +25,24 @@
 //!   the run's own text. The endpoint's breaker and the client timeout are
 //!   why a failing endpoint keeps the run and the request still answers;
 //!   unconfigured, nothing embeds and no error.
+//!
+//! @joestump 1/1/2027 - Added with issue #24: `GET /v1/runs/{trace}` and
+//!   `GET /v1/runs/{trace}/similar` read runs back over HTTP. The read routes
+//!   take a reader token that is distinct from the writer tokens, so `lattice
+//!   show` and `similar` can answer while serve holds the data directory.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Path, Query, Request, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json as AxumJson, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio_util::sync::CancellationToken;
@@ -64,6 +69,15 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DRAIN: Duration = Duration::from_secs(8);
 /// How long one database write may take before the request is refused.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long one database read may take before the request is refused.
+pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many nearest runs the similar route answers with when `?limit=` is
+/// absent. Matches the CLI's own default.
+pub const DEFAULT_SIMILAR_LIMIT: usize = 10;
+/// The most nearest runs one similar request may ask the graph to fuse. The
+/// limit reaches the search as its candidate count for both sources, so an
+/// unbounded one is a whole-graph scan bought with one query parameter.
+pub const MAX_SIMILAR_LIMIT: usize = 100;
 
 /// Everything a request needs, as handles, so no `Arc`.
 #[derive(Clone)]
@@ -73,6 +87,9 @@ pub struct App {
     /// Cancelled when the server stops.
     pub stop: CancellationToken,
     writers: Arc<[WriterDigest]>,
+    /// The reader credential, when one is configured. Seeded once, like the
+    /// writer digests, so every read route compares against the same digest.
+    reader: Option<ReaderDigest>,
     /// The embedding endpoint, when one is configured. Shared by every
     /// clone, so the breaker counts failures across requests.
     embedder: Option<Arc<Embedder>>,
@@ -92,12 +109,20 @@ impl App {
             })
             .collect::<Vec<_>>()
             .into();
+        let reader = config
+            .auth
+            .reader_token
+            .as_deref()
+            .map(|value| ReaderDigest {
+                digest: digest(value),
+            });
         let embedder = Embedder::from_config(&config.embedding)?.map(Arc::new);
         Ok(Self {
             config,
             store,
             stop: CancellationToken::new(),
             writers,
+            reader,
             embedder,
         })
     }
@@ -106,6 +131,14 @@ impl App {
 /// One configured token, reduced to its name and a fixed-size digest.
 struct WriterDigest {
     name: String,
+    digest: [u8; 32],
+}
+
+/// The reader credential, reduced to a fixed-size digest at startup, the same
+/// way each writer token is. A reader carries no name: reading is not
+/// attributed.
+#[derive(Clone)]
+struct ReaderDigest {
     digest: [u8; 32],
 }
 
@@ -141,21 +174,53 @@ fn writer_name(writers: &[WriterDigest], header: Option<&HeaderValue>) -> Option
     matched
 }
 
-/// Requires a writer token before routing or reading a body. `/healthz` is
-/// public for liveness probes.
+/// True when the presented header matches the reader credential, comparing
+/// fixed-size digests in constant time.
+// Governing: ADR-0004
+fn reader_match(reader: &ReaderDigest, header: Option<&HeaderValue>) -> bool {
+    let Some(value) = header.and_then(|header| header.to_str().ok()) else {
+        return false;
+    };
+    let Some((scheme, token)) = value.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
+        return false;
+    }
+    let presented = digest(token);
+    bool::from(reader.digest.ct_eq(&presented))
+}
+
+/// Requires a bearer token before routing or reading a body. `/healthz` is
+/// public for liveness probes. The read routes take the reader token; every
+/// other route takes a writer token.
 // Governing: ADR-0004, REQ-001, REQ-003
 async fn authenticate(
     State(app): State<App>,
     mut request: Request,
     next: Next,
 ) -> Result<Response, Error> {
-    if request.uri().path() == "/healthz" {
+    let path = request.uri().path();
+    if path == "/healthz" {
+        return Ok(next.run(request).await);
+    }
+    if is_read_route(path) {
+        let reader = app.reader.as_ref().ok_or(Error::Unauthorized)?;
+        if !reader_match(reader, request.headers().get(AUTHORIZATION)) {
+            return Err(Error::Unauthorized);
+        }
         return Ok(next.run(request).await);
     }
     let name = writer_name(&app.writers, request.headers().get(AUTHORIZATION))
         .ok_or(Error::Unauthorized)?;
     request.extensions_mut().insert(WriterName(name));
     Ok(next.run(request).await)
+}
+
+/// The read routes serve the graph back to a reader; they sit under
+/// `/v1/runs`.
+fn is_read_route(path: &str) -> bool {
+    path == "/v1/runs" || path.starts_with("/v1/runs/")
 }
 
 /// axum's own `Json` answers a bad body with plain text and a status of
@@ -211,7 +276,9 @@ pub struct Accepted {
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/v1/traces", post(traces))
-        .route("/healthz", axum::routing::get(|| async { "ok" }))
+        .route("/v1/runs/{trace}", get(run))
+        .route("/v1/runs/{trace}/similar", get(similar))
+        .route("/healthz", get(|| async { "ok" }))
         .fallback(|| async { Err::<(), _>(Error::NoRoute) })
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -269,6 +336,172 @@ async fn traces(
         written: writes.written,
         duplicates: writes.duplicates,
     }))
+}
+
+/// The columns the run read returns, in the order the query lists them.
+const RUN_COLUMNS: [&str; 14] = [
+    "trace_id",
+    "run_id",
+    "task_outcome",
+    "model",
+    "harness",
+    "error_type",
+    "writer_name",
+    "span_count",
+    "tokens_input",
+    "tokens_output",
+    "tokens_total",
+    "duration_ns",
+    "telemetry_error",
+    "search_text",
+];
+
+/// The query that reads one run's attributes, keyed on its trace.
+const RUN_QUERY: &str = "MATCH (r:Run {trace_id: $trace})
+ RETURN r.trace_id, r.run_id, r.task_outcome, r.model, r.harness, r.error_type,
+        r.writer_name, r.span_count, r.tokens_input, r.tokens_output,
+        r.tokens_total, r.duration_ns, r.telemetry_error, r.search_text";
+
+/// The optional `?limit=` on the similar route.
+#[derive(Deserialize)]
+struct SimilarQuery {
+    limit: Option<usize>,
+}
+
+/// The candidate count the similar route asks the graph for. Absent is the
+/// default; zero would fuse nothing; anything above the cap is brought down
+/// to it, so one request cannot ask for the whole graph.
+// Governing: ADR-0004
+fn similar_limit(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_SIMILAR_LIMIT)
+        .clamp(1, MAX_SIMILAR_LIMIT)
+}
+
+/// Runs a read-only query on a blocking task, because Engram's session hands
+/// work to its engine threads and blocks the caller for the reply.
+async fn read(store: Store, trace: &str, query: &str) -> Result<Vec<Vec<String>>, Error> {
+    let trace = trace.to_string();
+    let query = query.to_string();
+    tokio::time::timeout(
+        READ_TIMEOUT,
+        tokio::task::spawn_blocking(move || store.run_for_trace(&trace, &query)),
+    )
+    .await
+    .map_err(|_| Error::DatabaseTimeout)?
+    .map_err(|_| Error::DatabaseTimeout)?
+    .map_err(Error::Database)
+}
+
+/// Reads one run back: its attributes as a JSON object. An unknown trace is
+/// a refusal, not an empty object: the run was asked for and the graph holds
+/// none.
+async fn run(
+    State(app): State<App>,
+    Path(trace): Path<String>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let rows = read(app.store.clone(), &trace, RUN_QUERY).await?;
+    let Some(row) = rows.first() else {
+        return Err(Error::Search(format!("no run for trace {trace}")));
+    };
+    Ok(Json(run_object(row)))
+}
+
+/// Finds the runs nearest one trace, by the graph's own hybrid search: the
+/// run's vector through the vector index and its text through the fulltext
+/// index, fused by ranked reciprocal fusion, nearest first. An unknown trace
+/// and a run without a vector are refusals, not an empty list.
+async fn similar(
+    State(app): State<App>,
+    Path(trace): Path<String>,
+    Query(query): Query<SimilarQuery>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let limit = similar_limit(query.limit);
+    let store = app.store.clone();
+    let counts = read(
+        store.clone(),
+        &trace,
+        "MATCH (r:Run {trace_id: $trace}) RETURN count(r)",
+    )
+    .await?;
+    let count = counts
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or_default();
+    if count == 0 {
+        return Err(Error::Search(format!("no run for trace {trace}")));
+    }
+    let vectorless = read(
+        store.clone(),
+        &trace,
+        "MATCH (r:Run {trace_id: $trace}) WHERE r.embedding IS NULL RETURN count(r)",
+    )
+    .await?;
+    let vectorless = vectorless
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or_default();
+    if vectorless > 0 {
+        return Err(Error::Search(
+            "the run carries no vector: nothing has embedded it yet".to_string(),
+        ));
+    }
+    let rows = read(
+        store,
+        &trace,
+        &format!(
+            "MATCH (r:Run {{trace_id: $trace}})
+             WITH r.embedding AS vec, coalesce(r.search_text, '') AS text
+             CALL engram.search.hybrid({{sources: [
+                 {{name: 'dense', vector: {{index: 'run_embedding', query: vec, k: {limit}}}}},
+                 {{name: 'lexical', fulltext: {{index: 'run_text', query: text, k: {limit}}}}}
+             ], limit: {limit}}})
+             YIELD node, score
+             RETURN node.trace_id, score"
+        ),
+    )
+    .await?;
+    let runs: Vec<serde_json::Value> = rows
+        .iter()
+        .map(|row| {
+            serde_json::json!({
+                "trace_id": row.first(),
+                "score": row.get(1),
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "runs": runs })))
+}
+
+/// Renders one run row as a JSON object, one key per column. An empty cell is
+/// a null; the count, token and duration columns become numbers, and
+/// `telemetry_error` a boolean, when the graph gives them.
+fn run_object(row: &[String]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (index, column) in RUN_COLUMNS.iter().enumerate() {
+        let cell = row.get(index).map(String::as_str).unwrap_or("");
+        let value = if cell.is_empty() {
+            serde_json::Value::Null
+        } else {
+            match *column {
+                "span_count" | "tokens_input" | "tokens_output" | "tokens_total"
+                | "duration_ns" => cell.parse::<i64>().map_or_else(
+                    |_| serde_json::Value::String(cell.to_string()),
+                    serde_json::Value::from,
+                ),
+                "telemetry_error" => match cell {
+                    "true" | "1" => serde_json::Value::Bool(true),
+                    "false" | "0" => serde_json::Value::Bool(false),
+                    _ => serde_json::Value::String(cell.to_string()),
+                },
+                _ => serde_json::Value::String(cell.to_string()),
+            }
+        };
+        map.insert((*column).to_string(), value);
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Projects traces into the graph on a blocking task, because Engram's
@@ -443,5 +676,14 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "internal", "{body}");
+    }
+
+    #[test]
+    fn the_similar_limit_stays_inside_its_bounds() {
+        assert_eq!(similar_limit(None), DEFAULT_SIMILAR_LIMIT);
+        assert_eq!(similar_limit(Some(7)), 7);
+        // Zero would fuse nothing, and an enormous one is a whole-graph scan.
+        assert_eq!(similar_limit(Some(0)), 1);
+        assert_eq!(similar_limit(Some(usize::MAX)), MAX_SIMILAR_LIMIT);
     }
 }

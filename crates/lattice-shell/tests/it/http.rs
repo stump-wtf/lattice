@@ -32,6 +32,14 @@ fn post(path: &str, body: Vec<u8>) -> Request<Body> {
     post_with_auth(path, body, Some(common::TOKEN))
 }
 
+fn get_with_auth(path: &str, auth: Option<&str>) -> Request<Body> {
+    let mut request = Request::get(path);
+    if let Some(token) = auth {
+        request = request.header("authorization", format!("Bearer {token}"));
+    }
+    request.body(Body::empty()).unwrap()
+}
+
 #[tokio::test]
 async fn a_trace_is_accepted_and_projected() {
     let app = super::common::app();
@@ -164,4 +172,113 @@ async fn health_stays_public_while_writes_still_need_a_token_with_no_writers() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
     let rows = app.store.query("MATCH (r:Run) RETURN count(r)").unwrap();
     assert_eq!(rows[0][0], "0");
+}
+
+#[tokio::test]
+async fn the_reader_token_reads_a_run_back() {
+    let app = super::common::app_with_reader();
+    // Write one run with the writer token, then read it back with the reader.
+    let (status, body) = send(app.clone(), post("/v1/traces", common::export("success"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let trace = "0102030405060708090a0b0c0d0e0f10";
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(&format!("/v1/runs/{trace}"), Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["trace_id"], trace, "{body}");
+    assert_eq!(body["run_id"], "run-1", "{body}");
+    assert_eq!(body["task_outcome"], "success", "{body}");
+    assert_eq!(body["harness"], "crush", "{body}");
+    assert_eq!(body["error_type"], "TimeoutError", "{body}");
+}
+
+#[tokio::test]
+async fn read_routes_take_the_reader_and_refuse_a_writer_token() {
+    let app = super::common::app_with_reader();
+    // Write one run so the read has something to return.
+    send(app.clone(), post("/v1/traces", common::export("success"))).await;
+    let trace = "0102030405060708090a0b0c0d0e0f10";
+    // The reader token works.
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(&format!("/v1/runs/{trace}"), Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The writer token is refused on the read route.
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(&format!("/v1/runs/{trace}"), Some(common::TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    // No token is refused.
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(&format!("/v1/runs/{trace}"), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+}
+
+#[tokio::test]
+async fn the_similar_route_reads_nearest_runs() {
+    let app = super::common::app_with_reader();
+    // Write the query's run and a near neighbour, each with a vector, so the
+    // hybrid search has something to fuse.
+    let export = |trace: &str, error: &str| {
+        format!(
+            r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"crush"}}}}]}},"scopeSpans":[{{"spans":[
+                {{"traceId":"{trace}","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900"}},
+                {{"traceId":"{trace}","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[{{"key":"error.type","value":{{"stringValue":"{error}"}}}}]}}
+            ]}}]}}]}}"#
+        )
+    };
+    const QUERY: &str = "0102030405060708090a0b0c0d0e0f10";
+    const NEAR: &str = "ff02030405060708090a0b0c0d0e0f10";
+    for (trace, error) in [(QUERY, "timeout"), (NEAR, "timeout")] {
+        let decoded = lattice_shell::otel::decode(export(trace, error).as_bytes()).unwrap();
+        for grouped in lattice_shell::otel::group(&decoded, &Default::default()) {
+            app.store.write_trace(&grouped, None).unwrap();
+        }
+    }
+    app.store
+        .query(
+            "MATCH (r:Run {trace_id: '0102030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [1.0, 0.0, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    app.store
+        .query(
+            "MATCH (r:Run {trace_id: 'ff02030405060708090a0b0c0d0e0f10'}) \
+             CALL db.create.setNodeVectorProperty(r, 'embedding', [0.9, 0.1, 0.0]) RETURN count(r)",
+        )
+        .unwrap();
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(
+            &format!("/v1/runs/{QUERY}/similar"),
+            Some(common::READER_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let runs = body["runs"].as_array().unwrap();
+    assert!(!runs.is_empty(), "{body}");
+    assert_eq!(runs[0]["trace_id"], QUERY, "{body}");
+    // An unknown trace is a refusal, not an empty list.
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(
+            "/v1/runs/ffffffffffffffffffffffffffffffff/similar",
+            Some(common::READER_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
 }
