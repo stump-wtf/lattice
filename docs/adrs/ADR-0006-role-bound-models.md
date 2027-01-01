@@ -80,9 +80,15 @@ ADR-0002 requires for judges.
 
 Scrubbing runs in a fixed order, and the core decides:
 
-1. **Deterministic first.** Known secret shapes (the gitleaks rule set, bearer
-   headers, private keys) are removed without asking a model.
-2. **Then the `scrub` role**, over what is left.
+1. **Deterministic first, from libraries, not our own patterns.** Secrets go
+   through Kingfisher's `kingfisher-scanner` crate (Apache-2.0, in process,
+   600-odd rules, Betterleaks TOML accepted for extras) with live validation
+   **off**: a telemetry sink never sends a found credential to its provider
+   to check it. Personal data (names, emails, phone numbers) goes through a
+   Presidio analyzer and anonymizer sidecar over REST when one is configured.
+   Lattice maintains no secret patterns of its own.
+2. **Then the `scrub` role**, over what is left: the context-dependent leaks
+   no pattern matches, such as a password written out in prose.
 3. **The core rules.** `lattice-decision-core` gets a servable predicate,
    proved like the promotion gate: content is servable only when the
    deterministic pass ran, the scrub role answered clean, and the run's
@@ -135,7 +141,7 @@ run's content is withheld from memories until a human clears it.
 
 ```mermaid
 flowchart LR
-  T[Span content] --> D[Deterministic scrub<br/>gitleaks rules, headers, keys]
+  T[Span content] --> D[Deterministic scrub<br/>Kingfisher secrets, Presidio PII]
   D --> S{scrub role<br/>e.g. Shieldstral}
   D --> SEC{security role<br/>e.g. JEV}
   S -- clean / dirty / no answer --> C[[decision core<br/>servable?]]
@@ -147,6 +153,8 @@ flowchart LR
 
 ## More Information
 
+* Kingfisher: https://github.com/mongodb/kingfisher (Rust crate `kingfisher-scanner`, descended from Nosey Parker)
+* Presidio: https://github.com/microsoft/presidio (PII analyzer and anonymizer, REST containers)
 * Shieldstral 1.0: https://mistral.ai/news/shieldstral (Apache 2.0, 3B, policy as a plain-language query)
 * JEV as a judge for agent-trace security: https://arxiv.org/abs/2609.34862
 * The `judge` role is the seam the evaluation spec's judges plug into; calibration (evaluation REQ-003) is unchanged.
