@@ -214,12 +214,32 @@ one to point at, because it already fronts the model providers.
 | `embedding.api_key` | unset | Sent as `Authorization: Bearer <key>`; sent only when set |
 | `embedding.timeout_seconds` | `10` | Bound on one request |
 
-With no endpoint nothing embeds and startup is unchanged. Nothing calls
-the provider yet: the keys are read, and ingest stores every run without a
-vector until a later change wires it in. The provider itself is built so
-that a model that is down cannot hang its caller: when the endpoint fails
-three times in a row the breaker opens for 30 seconds and calls fail fast
-without reaching it.
+With no endpoint nothing embeds and startup is unchanged. With one set,
+ingest embeds every run of each export (#7): the run's `search_text`, which
+is its harness, model, span names and error type joined, never its message
+content, becomes a vector on the `Run` node, and `similar` searches it
+(#20, #21). A run whose embedding fails is kept without a vector and is
+not retried until the same trace is exported again. The provider itself is
+built so that a model that is down cannot hang its caller: when the
+endpoint fails three times in a row the breaker opens for 30 seconds and
+calls fail fast without reaching it.
+
+Deployed on StumpCloud's apps01 (`stumpcloud/ansible`
+`playbooks/services/lattice.yaml`), the embedding route is the fleet's
+LiteLLM gateway and the model the local bge-m3:
+
+```
+LATTICE_EMBEDDING__ENDPOINT=https://litellm.stump.rocks/v1
+LATTICE_EMBEDDING__MODEL=bge-m3
+LATTICE_EMBEDDING__API_KEY=<from OpenBao>
+LATTICE_EMBEDDING__TIMEOUT_SECONDS=30
+```
+
+The endpoint carries `/v1` because the binary posts to
+`{endpoint}/embeddings` and LiteLLM serves `/v1/embeddings`.
+
+@joestump-agent 01/01/2027 - Corrected: the paragraph said nothing called
+  the provider, which stopped being true in #7. Added the apps01 values.
 
 ```toml
 [embedding]
