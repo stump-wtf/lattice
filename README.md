@@ -161,6 +161,69 @@ outcome (`lattice.eval.task_outcome`, one of `success`, `partial`,
 `failure`). A run with no outcome marker is `unknown`, and `unknown` never
 promotes.
 
+### The run-outcome hook
+
+The first producer of the outcome marker is `lattice hook`, wired to Claude
+Code's `Stop` and `SessionEnd` hooks. Each firing reads the event JSON from
+stdin, folds the session's transcript into facts, and posts one terminal
+`agent.run` span to `hook.endpoint`: the agent (`hook.agent`, default
+`claude-code`), the run — the session, so `Stop` and `SessionEnd` land in one
+run — and the outcome read off the transcript.
+
+A normal end records `unknown` plus the fact `ended_cleanly`, because a
+session that simply stopped is not evidence that the task succeeded
+(ADR-0002). An API error entry that ends the session records `failure`.
+`success` comes only from external evidence — a Switchboard `complete`, a
+merged PR, CI green on the head — which posts a marker span into the same
+run:
+
+```sh
+lattice outcome <run-id> success   # or partial, or failure
+```
+
+`<run-id>` is the session the hook named the run by. The transcript's
+timestamps, model and token usage become the span's start and end,
+`gen_ai.request.model` and its token counts, so a run the hook posts carries
+real measures, not only a marker. The hook's firings share one `agent.run`
+span: every firing re-posts it, and the receiver refreshes its counts, clean
+fact and end to the latest transcript view, so repeated firings never double
+the run's tokens. `lattice outcome` posts its own marker span into the same
+run, carrying no measures.
+
+Claude Code's own exporter sends spans under its own trace ids, each carrying
+`session.id`. At ingest, spans whose `session.id` matches a run's run id are
+attached to that run, so the runtime's spans and the hook's marker share one
+run, and the measures fold from all of them. Writers that send no session id
+— switchman and crush today — ingest unchanged.
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "lattice hook" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "lattice hook" }] }]
+  }
+}
+```
+
+The hook posts with the writer token from `hook.token`, so the receiver must
+accept it. It prints one JSON line — the trace, the span, the outcome and the
+receiver's answer — and exits non-zero when the endpoint refuses.
+
+@review-agent 01/01/2027 - Added while reviewing #28. Claude Code takes exit
+code 2 from a `Stop` hook as orders to block the stop and show stderr to the
+agent, which would wedge a session on a telemetry failure. So `lattice hook`
+never leaves 2: a failure the exit table maps to 2 (a config file this build
+cannot read, an event shape it cannot parse) leaves as 1 instead. Every other
+command keeps the table's codes. The post is bounded by
+`hook.timeout_seconds`, because the agent waits on the hook.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hook.endpoint` | `http://127.0.0.1:4318` | OTLP endpoint to post to, without the path |
+| `hook.token` | unset | Bearer token the endpoint's writer accepts; never printed |
+| `hook.agent` | `claude-code` | Agent name stamped on every run the hook posts |
+| `hook.timeout_seconds` | `10` | Bound on one post; zero is refused |
+
 ### Message content policy
 
 `otel.message_content` controls message-content attributes. The default is
@@ -222,13 +285,15 @@ Layered, each layer overriding the one before:
    `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
    `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
    `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
-   `LATTICE_OTEL__MESSAGE_CONTENT`.
+   `LATTICE_OTEL__MESSAGE_CONTENT`,
+   `LATTICE_HOOK__ENDPOINT`, `LATTICE_HOOK__TOKEN`, `LATTICE_HOOK__AGENT`,
+   `LATTICE_HOOK__TIMEOUT_SECONDS`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
 resolved configuration with `lattice check-config`; it prints the
-embedding key, every writer token value and the reader token value as
-`"***"`, never as itself.
+embedding key, every writer token value, the reader token value and the hook
+token as `"***"`, never as itself.
 `LATTICE_AUTH__WRITER_TOKENS` is a JSON array of `{"name":...,"value":...}`
 objects and overrides the file's `auth.writer_tokens` list.
 

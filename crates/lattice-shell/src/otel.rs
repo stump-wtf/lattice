@@ -407,6 +407,33 @@ pub const MESSAGE_CONTENT_KEYS: [&str; 9] = [
 // Governing: ADR-0001, REQ-001
 pub const SECRET_KEYS: [&str; 3] = ["headers", "authorization", "api_key"];
 
+/// The attribute key a runtime stamps its session identifier under. Claude
+/// Code's exporter writes `session.id` on every span; a run whose marker
+/// names the session joins the spans that carry it.
+pub const SESSION_ATTRIBUTE: &str = "session.id";
+
+/// The session id a span carries, when it carries one: a string or an
+/// integer, as a marker is. Spans of writers that send no session — today
+/// that is switchman and crush — carry none and are not joined.
+pub fn session_id(span: &SpanRecord) -> Option<String> {
+    find(
+        span.attributes.as_deref().unwrap_or_default(),
+        SESSION_ATTRIBUTE,
+    )
+    .and_then(|value| value.identifier())
+}
+
+/// Whether a span records that the session it belongs to ended cleanly: the
+/// hook's fact, set when the session's last conversation entry was not an
+/// API error. Absent on spans that name no such fact.
+pub fn ended_cleanly(span: &SpanRecord) -> Option<bool> {
+    find(
+        span.attributes.as_deref().unwrap_or_default(),
+        "lattice.eval.ended_cleanly",
+    )
+    .and_then(|value| value.bool_value)
+}
+
 /// The key prefixes under which HTTP request headers travel.
 const SECRET_KEY_PREFIXES: [&str; 2] = ["http.request.header.", "http.request.headers."];
 

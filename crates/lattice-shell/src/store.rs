@@ -38,6 +38,12 @@
 //!   index over its error type and attribute text, and every write folds
 //!   the run's text (`search_text`) beside its other facts, read back so a
 //!   split trace keeps the text of every export.
+//!
+//! @joestump 01/01/2027 - Review of #28: spans carry the session id and the
+//!   clean-end fact they were sent with, and every write joins the spans of
+//!   a session into the runs already carrying that session as their run id,
+//!   so Claude Code's own spans land beside the hook's marker in one run.
+//!   Writers that send no session id are ingested unchanged.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -207,20 +213,30 @@ impl Store {
                 super::otel::output_tokens(span).and_then(|count| i64::try_from(count).ok());
             let kind = super::otel::span_kind_name(span.kind.as_deref());
             let message_content = super::otel::message_content(span);
+            let span_session = super::otel::session_id(span);
+            let ended_cleanly = super::otel::ended_cleanly(span);
             let statement = session.run(
                 "MATCH (r:Run {trace_id: $trace})
                  MERGE (s:Span {trace_id: $trace, span_id: $span})
                  ON CREATE SET s.name = $name,
                                s.start_ns = $start,
                                s.end_ns = $end,
-                               s.telemetry_error = $error,
                                s.parent_span_id = $parent,
                                s.tokens = $tokens,
                                s.tokens_input = $tokens_input,
                                s.tokens_output = $tokens_output,
                                s.kind = $kind,
                                s.message_content = $message_content,
+                               s.session_id = $session,
+                               s.ended_cleanly = $ended_cleanly,
                                s.ordinal = $ordinal
+                 SET s.telemetry_error = CASE WHEN s.telemetry_error OR $error THEN true ELSE false END,
+                     s.tokens = CASE WHEN $tokens IS NULL THEN s.tokens ELSE $tokens END,
+                     s.tokens_input = CASE WHEN $tokens_input IS NULL THEN s.tokens_input ELSE $tokens_input END,
+                     s.tokens_output = CASE WHEN $tokens_output IS NULL THEN s.tokens_output ELSE $tokens_output END,
+                     s.end_ns = CASE WHEN $end = '' THEN s.end_ns ELSE $end END,
+                     s.ended_cleanly = CASE WHEN $ended_cleanly IS NULL THEN s.ended_cleanly ELSE $ended_cleanly END,
+                     s.session_id = CASE WHEN $session IS NULL THEN s.session_id ELSE $session END
                  MERGE (r)-[:CONTAINS]->(s)",
                 [
                     ("trace", Param::from(trace_hex.clone())),
@@ -241,6 +257,8 @@ impl Store {
                     ("tokens_output", Param::from(tokens_output)),
                     ("kind", Param::from(kind)),
                     ("message_content", Param::from(message_content)),
+                    ("session", Param::from(span_session)),
+                    ("ended_cleanly", Param::from(ended_cleanly)),
                     ("ordinal", Param::from(ordinal)),
                 ],
             )?;
@@ -251,6 +269,24 @@ impl Store {
             } else {
                 duplicates = duplicates.saturating_add(1);
             }
+        }
+        // The session this trace belongs to: its run marker when one
+        // arrived, else the session id its spans carry. Spans of one
+        // session sit in other runs under their own trace ids, so every
+        // run already carrying this session id takes the session's spans:
+        // the run the hook's marker names is where the session joins.
+        // Writers that send no session id are unaffected.
+        let join_session = trace
+            .run
+            .clone()
+            .or_else(|| trace.spans.iter().find_map(super::otel::session_id));
+        if let Some(join_session) = join_session {
+            session.run(
+                "MATCH (target:Run {run_id: $session})
+                 MATCH (s:Span) WHERE s.session_id = $session
+                 MERGE (target)-[:CONTAINS]->(s)",
+                [("session", Param::from(join_session))],
+            )?;
         }
         // The run describes itself. Model, harness and error type come from
         // the export that carries them, in the marker pattern: set whenever

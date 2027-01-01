@@ -20,6 +20,7 @@
 )]
 mod cli;
 mod gates;
+mod hook;
 mod http;
 mod ingest;
 mod parse;

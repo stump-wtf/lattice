@@ -10,7 +10,8 @@ One binary, an embedded Engram graph, no admin console.
 - `crates/lattice-decision-core`: the decision core. Outcome derivation,
   evaluation lineage, the promotion gate.
 - `crates/lattice-shell`: the shell. The binary, the OTLP/JSON and
-  OTLP/protobuf receiver, the Engram adapter, configuration, logging.
+  OTLP/protobuf receiver, the Engram adapter, the run-outcome hook,
+  configuration, logging.
   Protobuf uses the published `opentelemetry-proto` prost messages and
   `prost`, with no local protoc build step.
 
