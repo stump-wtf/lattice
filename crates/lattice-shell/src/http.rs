@@ -71,6 +71,13 @@ pub const DRAIN: Duration = Duration::from_secs(8);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long one database read may take before the request is refused.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// How many nearest runs the similar route answers with when `?limit=` is
+/// absent. Matches the CLI's own default.
+pub const DEFAULT_SIMILAR_LIMIT: usize = 10;
+/// The most nearest runs one similar request may ask the graph to fuse. The
+/// limit reaches the search as its candidate count for both sources, so an
+/// unbounded one is a whole-graph scan bought with one query parameter.
+pub const MAX_SIMILAR_LIMIT: usize = 100;
 
 /// Everything a request needs, as handles, so no `Arc`.
 #[derive(Clone)]
@@ -361,6 +368,16 @@ struct SimilarQuery {
     limit: Option<usize>,
 }
 
+/// The candidate count the similar route asks the graph for. Absent is the
+/// default; zero would fuse nothing; anything above the cap is brought down
+/// to it, so one request cannot ask for the whole graph.
+// Governing: ADR-0004
+fn similar_limit(requested: Option<usize>) -> usize {
+    requested
+        .unwrap_or(DEFAULT_SIMILAR_LIMIT)
+        .clamp(1, MAX_SIMILAR_LIMIT)
+}
+
 /// Runs a read-only query on a blocking task, because Engram's session hands
 /// work to its engine threads and blocks the caller for the reply.
 async fn read(store: Store, trace: &str, query: &str) -> Result<Vec<Vec<String>>, Error> {
@@ -399,7 +416,7 @@ async fn similar(
     Path(trace): Path<String>,
     Query(query): Query<SimilarQuery>,
 ) -> Result<Json<serde_json::Value>, Error> {
-    let limit = query.limit.unwrap_or(10);
+    let limit = similar_limit(query.limit);
     let store = app.store.clone();
     let counts = read(
         store.clone(),
@@ -659,5 +676,14 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(body["error"]["code"], "internal", "{body}");
+    }
+
+    #[test]
+    fn the_similar_limit_stays_inside_its_bounds() {
+        assert_eq!(similar_limit(None), DEFAULT_SIMILAR_LIMIT);
+        assert_eq!(similar_limit(Some(7)), 7);
+        // Zero would fuse nothing, and an enormous one is a whole-graph scan.
+        assert_eq!(similar_limit(Some(0)), 1);
+        assert_eq!(similar_limit(Some(usize::MAX)), MAX_SIMILAR_LIMIT);
     }
 }

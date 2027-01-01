@@ -382,7 +382,10 @@ fn similar(store: &Store, trace: &str, limit: usize, json: bool) -> Result<Strin
 /// A non-success status surfaces the error envelope's message, so an operator
 /// sees why the read was refused.
 async fn get_json(url: &str, token: Option<&str>) -> Result<serde_json::Value, Error> {
+    // A little past the server's own request timeout, so a stuck read is
+    // answered by the server's envelope rather than hanging the CLI.
     let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(35))
         .build()
         .map_err(|error| Error::Search(error.to_string()))?;
     let mut request = client.get(url);
