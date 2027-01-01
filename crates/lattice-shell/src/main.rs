@@ -18,6 +18,16 @@
 //!   runs the graph's hybrid search over the run's own vector and text and
 //!   prints the nearest runs, so a trajectory can be found by what it looks
 //!   like, not only by its identifier.
+//! @joestump 01/01/2027 - Added with issue #26: `hook`, the first producer
+//!   of the run outcome marker, reading a Claude Code Stop or SessionEnd
+//!   event from stdin and posting one terminal `agent.run` span.
+//! @joestump 01/01/2027 - Review of #28: `outcome <run-id> <result>` posts
+//!   the outcome external evidence gives a run — a Switchboard complete, a
+//!   merged PR, CI green — through the same terminal span.
+//!
+//! @review-agent 01/01/2027 - Review of #28: `hook` leaves through
+//!   `fail_hook`, because Claude Code takes exit code 2 from a Stop hook as
+//!   orders to block the stop and show the message to the agent.
 //!
 //! @joestump 1/1/2027 - Added with issue #24: `show` and `similar` take
 //!   `--url`, so they read a run back over HTTP from a running server instead
@@ -27,11 +37,12 @@
 //!   graph holds without a vector once at startup — the retry for a run whose
 //!   embedding failed — and `lattice embed` runs that sweep on demand, with
 //!   `--all` re-embedding every run.
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lattice_decision_core::outcome::TaskResult;
 use lattice_shell::config::Config;
 use lattice_shell::embedding::Embedder;
 use lattice_shell::error::{ConfigError, Error};
@@ -114,6 +125,36 @@ enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Post one run-outcome marker for a Claude Code Stop or SessionEnd hook
+    /// event read from stdin
+    Hook,
+    /// Post the task outcome external evidence gives a run
+    Outcome {
+        /// The run's identifier: the session the hook named it by
+        run_id: String,
+        /// The outcome the evidence supports
+        #[arg(value_enum)]
+        result: ResultArg,
+    },
+}
+
+/// The three outcomes external evidence can give a run. `unknown` is the
+/// hook's own honest default and has nothing to post.
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum ResultArg {
+    Success,
+    Partial,
+    Failure,
+}
+
+impl From<ResultArg> for TaskResult {
+    fn from(value: ResultArg) -> Self {
+        match value {
+            ResultArg::Success => TaskResult::Success,
+            ResultArg::Partial => TaskResult::Partial,
+            ResultArg::Failure => TaskResult::Failure,
+        }
+    }
 }
 
 #[tokio::main]
@@ -130,7 +171,13 @@ async fn main() -> ExitCode {
     let env = |name: &str| std::env::var(name).ok();
     let mut config = match Config::resolve(cli.config.as_ref(), env) {
         Ok(config) => config,
-        Err(error) => return fail(error),
+        // A broken config file is exit 2, which a `Stop` hook must not use.
+        Err(error) => {
+            return match &cli.command {
+                Command::Hook => fail_hook(error),
+                _ => fail(error),
+            };
+        }
     };
     match cli.command {
         Command::CheckConfig { quiet } => match toml::to_string_pretty(&config) {
@@ -240,6 +287,44 @@ async fn main() -> ExitCode {
             }
             match run(config).await {
                 Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(error),
+            }
+        }
+        Command::Hook => {
+            let mut input = Vec::new();
+            if let Err(error) = io::stdin().read_to_end(&mut input) {
+                return fail(Error::Upstream(format!("stdin: {error}")));
+            }
+            match lattice_shell::hook::run(&input, &config).await {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(text) => {
+                        if let Err(error) = emit(&format!("{text}\n")) {
+                            return pipe(error);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("lattice: could not render the summary: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(error) => fail_hook(error),
+            }
+        }
+        Command::Outcome { run_id, result } => {
+            match lattice_shell::hook::post_outcome(&run_id, result.into(), &config).await {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(text) => {
+                        if let Err(error) = emit(&format!("{text}\n")) {
+                            return pipe(error);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("lattice: could not render the summary: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
                 Err(error) => fail(error),
             }
         }
@@ -570,13 +655,33 @@ fn pipe(error: io::Error) -> ExitCode {
 }
 
 fn fail(error: Error) -> ExitCode {
-    // The client message is `error`; the cause is why, and only stderr sees it.
+    report(&error);
+    u8::try_from(error.exit()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// Writes the same message as `fail`, then exits the way a hook may.
+///
+/// Claude Code reads exit code 2 from a `Stop` hook as a blocking error: the
+/// stderr goes to the agent and the stop is refused, so the agent works,
+/// stops, and is blocked again on the same message. Telemetry must not wedge
+/// a session, so a failure the table maps to 2 — a bad config file, an event
+/// this build cannot parse — leaves as 1: still non-zero for whoever wired
+/// the hook up, never a block.
+fn fail_hook(error: Error) -> ExitCode {
+    report(&error);
+    match error.exit() {
+        2 => ExitCode::FAILURE,
+        code => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
+    }
+}
+
+/// The client message is `error`; the cause is why, and only stderr sees it.
+fn report(error: &Error) {
     eprint!("lattice: {error}");
-    let mut source = std::error::Error::source(&error);
+    let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         eprint!(": {cause}");
         source = cause.source();
     }
     eprintln!();
-    u8::try_from(error.exit()).map_or(ExitCode::FAILURE, ExitCode::from)
 }

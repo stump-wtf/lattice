@@ -13,6 +13,8 @@ Commands:
   show          Read one run back from the graph
   similar       Find the runs nearest one trace, by its vector and text
   embed         Embed runs that carry no vector, or every run with --all
+  hook          Post one run-outcome marker for a Claude Code Stop or SessionEnd hook event read from stdin
+  outcome       Post the task outcome external evidence gives a run
   help          Print this message or the help of the given subcommand(s)
 
 Options:
