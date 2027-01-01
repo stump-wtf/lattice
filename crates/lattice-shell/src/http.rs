@@ -30,6 +30,13 @@
 //!   `GET /v1/runs/{trace}/similar` read runs back over HTTP. The read routes
 //!   take a reader token that is distinct from the writer tokens, so `lattice
 //!   show` and `similar` can answer while serve holds the data directory.
+//!
+//! @joestump 01/01/2027 - Added with issue #25: the embedding pass now
+//!   de-duplicates by the hash of the text it embedded, so a repeat export
+//!   of an unchanged run costs no call; a run whose embedding failed is
+//!   kept vectorless and counted, and the startup sweep retries it. The
+//!   response, the `ingested` log line and `/healthz` all carry the counts,
+//!   and an empty `search_text` no longer goes out as an empty input.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -125,6 +132,13 @@ impl App {
             reader,
             embedder,
         })
+    }
+
+    /// The embedding endpoint, when one is configured. The handle is shared,
+    /// so a caller can move it to its own task and the breaker still counts
+    /// every failure.
+    pub fn embedder(&self) -> Option<&Arc<Embedder>> {
+        self.embedder.as_ref()
     }
 }
 
@@ -269,6 +283,14 @@ pub struct Accepted {
     pub traces: usize,
     pub written: u64,
     pub duplicates: u64,
+    /// Runs that got a vector in this request.
+    pub embedded: u64,
+    /// Runs already carrying the vector for their current text.
+    pub skipped: u64,
+    /// Runs whose embedding failed and are kept without a vector.
+    pub failed: u64,
+    /// Runs the graph holds without a vector, after this request.
+    pub vectorless: u64,
 }
 
 /// The router. Public, and takes everything it needs, so tests call it
@@ -278,7 +300,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/traces", post(traces))
         .route("/v1/runs/{trace}", get(run))
         .route("/v1/runs/{trace}/similar", get(similar))
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(health))
         .fallback(|| async { Err::<(), _>(Error::NoRoute) })
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -295,6 +317,29 @@ pub fn router(app: App) -> Router {
 /// the hook has already written it to stderr.
 fn panicked(_: Box<dyn std::any::Any + Send>) -> Response {
     Error::Panic.into_response()
+}
+
+/// The health route: liveness plus the state of the embedding endpoint and
+/// the runs waiting for a vector, so a bad key or a dead endpoint is visible
+/// before the first export lands.
+// Governing: ADR-0004, REQ-003
+async fn health(State(app): State<App>) -> AxumJson<serde_json::Value> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let vectorless = count_vectorless(&app.store).unwrap_or_default();
+    let embedding = app.embedder.as_ref().map(|embedder| {
+        serde_json::json!({
+            "configured": true,
+            "failures": embedder.failures(),
+            "open": !embedder.accepts_at(now),
+        })
+    });
+    AxumJson(serde_json::json!({
+        "status": "ok",
+        "embedding": embedding,
+        "vectorless_runs": vectorless,
+    }))
 }
 
 /// Selects JSON or protobuf from the media type, ignoring parameters.
@@ -329,12 +374,16 @@ async fn traces(
     let encoding = encoding(&headers)?;
     let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
-    let (traces, writes) =
+    let (traces, writes, embedding) =
         project(app.store.clone(), grouped, &writer, app.embedder.as_deref()).await?;
     Ok(Json(Accepted {
         traces,
         written: writes.written,
         duplicates: writes.duplicates,
+        embedded: embedding.embedded,
+        skipped: embedding.skipped,
+        failed: embedding.failed,
+        vectorless: embedding.vectorless,
     }))
 }
 
@@ -504,6 +553,19 @@ fn run_object(row: &[String]) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
+/// What one embedding pass did, for the response and the log line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Embedding {
+    /// Runs that got a vector in this pass.
+    pub embedded: u64,
+    /// Runs already carrying the vector for their current text.
+    pub skipped: u64,
+    /// Runs whose embedding failed and are kept without a vector.
+    pub failed: u64,
+    /// Runs the graph holds without a vector, after the pass.
+    pub vectorless: u64,
+}
+
 /// Projects traces into the graph on a blocking task, because Engram's
 /// session hands work to its engine threads and blocks the caller for the
 /// reply. Every wait has a limit.
@@ -513,7 +575,7 @@ pub async fn project(
     traces: Vec<Trace>,
     writer: &str,
     embedder: Option<&Embedder>,
-) -> Result<(usize, Writes), Error> {
+) -> Result<(usize, Writes, Embedding), Error> {
     let n = traces.len();
     let writer_for_write = writer.to_string();
     let store_for_write = store.clone();
@@ -538,29 +600,44 @@ pub async fn project(
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(Error::Database)?;
-    if let Some(embedder) = embedder {
-        embed_runs(&store, &traces, embedder).await?;
-    }
+    let embedding = if let Some(embedder) = embedder {
+        embed_runs(&store, &traces, embedder).await?
+    } else {
+        Embedding::default()
+    };
     tracing::info!(
         writer = writer,
         traces = n,
         written = writes.written,
         duplicates = writes.duplicates,
+        embedded = embedding.embedded,
+        skipped = embedding.skipped,
+        failed = embedding.failed,
+        vectorless = embedding.vectorless,
         "ingested"
     );
-    Ok((n, writes))
+    Ok((n, writes, embedding))
 }
 
 /// Puts a vector on every run just written, from the run's own text: what
-/// the fulltext index covers and the vector describes. A failing endpoint
-/// keeps the run without its vector: the breaker and the client timeout are
-/// why the request still answers, and a run without a vector is searchable
-/// by text alone.
-async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Result<(), Error> {
+/// the fulltext index covers and the vector describes. A run whose text has
+/// not changed since it was last embedded costs no call: the hash of the
+/// text guards that. A failing endpoint keeps the run without its vector:
+/// the breaker and the client timeout are why the request still answers, and
+/// the startup sweep retries it. An empty text sends no input at all: there
+/// is nothing to describe.
+async fn embed_runs(
+    store: &Store,
+    traces: &[Trace],
+    embedder: &Embedder,
+) -> Result<Embedding, Error> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     let mut session = store.session().map_err(Error::Database)?;
+    let mut embedded = 0u64;
+    let mut skipped = 0u64;
+    let mut failed = 0u64;
     for trace in traces {
         let trace_hex = trace
             .id
@@ -573,10 +650,26 @@ async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Res
             key: "trace_id",
             value: &trace_hex,
         };
-        let text = run_text(&mut session, &trace_hex)?;
-        match embed_and_store(embedder, &mut session, &node, &text, now).await {
-            Ok(()) => {}
+        let state = run_state(&mut session, &trace_hex)?;
+        let hash = text_hash(&state.text);
+        if !state.vectorless && state.hash.as_deref() == Some(hash.as_str()) {
+            // The vector already describes this exact text: no call needed.
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        if state.text.trim().is_empty() {
+            // An empty text describes nothing: the run waits for text
+            // before a vector is worth a call.
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        match embed_and_store(embedder, &mut session, &node, &state.text, now).await {
+            Ok(()) => {
+                set_embedding_hash(&mut session, &trace_hex, &hash)?;
+                embedded = embedded.saturating_add(1);
+            }
             Err(error) => {
+                failed = failed.saturating_add(1);
                 tracing::warn!(
                     error = %error,
                     trace = %trace_hex,
@@ -585,27 +678,178 @@ async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Res
             }
         }
     }
-    Ok(())
+    let vectorless = count_vectorless(store)?;
+    Ok(Embedding {
+        embedded,
+        skipped,
+        failed,
+        vectorless,
+    })
 }
 
-/// The run's text as the graph holds it: harness, model, span names and
-/// error type, folded by `write_trace`.
-fn run_text(session: &mut engram::Session, trace_hex: &str) -> Result<String, Error> {
+/// What one run looks like to the embedding pass: its text as the graph
+/// holds it, the hash of the text its vector was built from, and whether it
+/// carries no vector at all.
+struct RunState {
+    text: String,
+    hash: Option<String>,
+    vectorless: bool,
+}
+
+/// Reads the run's state in one query: harness, model, span names and error
+/// type are folded into `search_text` by `write_trace`; `embedding_hash`
+/// records the text the vector was built from; `embedding IS NULL` says
+/// whether a vector is there at all.
+fn run_state(session: &mut engram::Session, trace_hex: &str) -> Result<RunState, Error> {
     let mut rows = session
         .run(
-            "MATCH (r:Run {trace_id: $trace}) RETURN r.search_text",
+            "MATCH (r:Run {trace_id: $trace}) \
+             RETURN r.search_text, r.embedding_hash, r.embedding IS NULL",
             [("trace", Param::from(trace_hex.to_string()))],
         )
         .map_err(Error::Database)?;
-    let mut text = String::new();
+    let mut state = RunState {
+        text: String::new(),
+        hash: None,
+        vectorless: true,
+    };
     for row in rows.by_ref() {
         let row = row.map_err(Error::Database)?;
         if let Some(value) = row.str(0) {
-            text = value.to_string();
+            state.text = value.to_string();
         }
+        state.hash = row.str(1).map(str::to_string);
+        state.vectorless = row.bool(2).unwrap_or(true);
     }
     rows.summary();
-    Ok(text)
+    Ok(state)
+}
+
+/// The hash of the text a vector was built from: SHA-256, as hex, the same
+/// shape the writer digests use. Two runs carry the same hash when their
+/// text is identical, which is how a repeat export is recognised.
+fn text_hash(text: &str) -> String {
+    let hash = Sha256::digest(text.as_bytes());
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Records the hash of the text a run's vector was built from, so a later
+/// export of an unchanged run can be recognised and skipped.
+fn set_embedding_hash(
+    session: &mut engram::Session,
+    trace_hex: &str,
+    hash: &str,
+) -> Result<(), Error> {
+    let mut rows = session
+        .run(
+            "MATCH (r:Run {trace_id: $trace}) SET r.embedding_hash = $hash RETURN count(r)",
+            [
+                ("trace", Param::from(trace_hex.to_string())),
+                ("hash", Param::from(hash.to_string())),
+            ],
+        )
+        .map_err(Error::Database)?;
+    for row in rows.by_ref() {
+        let _ = row.map_err(Error::Database)?;
+    }
+    rows.summary();
+    Ok(())
+}
+
+/// How many runs the graph holds without a vector: the metric the health
+/// route and `check-config` report.
+pub fn count_vectorless(store: &Store) -> Result<u64, Error> {
+    let rows = store
+        .query("MATCH (r:Run) WHERE r.embedding IS NULL RETURN count(r)")
+        .map_err(Error::Database)?;
+    let count = rows
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|cell| cell.parse::<u64>().ok())
+        .unwrap_or_default();
+    Ok(count)
+}
+
+/// What one sweep did, for the log line and the `embed` command.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Sweep {
+    /// Runs that got a vector in this sweep.
+    pub embedded: u64,
+    /// Runs already carrying the vector for their current text.
+    pub skipped: u64,
+    /// Runs whose embedding failed and are kept without a vector.
+    pub failed: u64,
+    /// Runs the graph holds without a vector, after the sweep.
+    pub vectorless: u64,
+}
+
+/// Embeds every run the graph holds without a vector — the retry for a run
+/// whose embedding failed while the endpoint was down — and, with `all`,
+/// every run at all. Called once at startup and by `lattice embed`.
+pub async fn sweep(store: &Store, embedder: &Embedder, all: bool) -> Result<Sweep, Error> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let mut session = store.session().map_err(Error::Database)?;
+    let statement = if all {
+        "MATCH (r:Run) RETURN r.trace_id, r.search_text, r.embedding_hash, r.embedding IS NULL \
+         ORDER BY r.trace_id"
+    } else {
+        "MATCH (r:Run) WHERE r.embedding IS NULL \
+         RETURN r.trace_id, r.search_text, r.embedding_hash, r.embedding IS NULL \
+         ORDER BY r.trace_id"
+    };
+    let mut rows = session.run(statement, ()).map_err(Error::Database)?;
+    let mut pending: Vec<(String, String, Option<String>, bool)> = Vec::new();
+    for row in rows.by_ref() {
+        let row = row.map_err(Error::Database)?;
+        let trace = row.str(0).map(str::to_string).unwrap_or_default();
+        let text = row.str(1).map(str::to_string).unwrap_or_default();
+        let hash = row.str(2).map(str::to_string);
+        let vectorless = row.bool(3).unwrap_or(true);
+        pending.push((trace, text, hash, vectorless));
+    }
+    rows.summary();
+    let mut embedded = 0u64;
+    let mut skipped = 0u64;
+    let mut failed = 0u64;
+    for (trace_hex, text, stored, vectorless) in pending {
+        let node = NodeKey {
+            label: "Run",
+            key: "trace_id",
+            value: &trace_hex,
+        };
+        let hash = text_hash(&text);
+        if !vectorless && stored.as_deref() == Some(hash.as_str()) {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        if text.trim().is_empty() {
+            skipped = skipped.saturating_add(1);
+            continue;
+        }
+        match embed_and_store(embedder, &mut session, &node, &text, now).await {
+            Ok(()) => {
+                set_embedding_hash(&mut session, &trace_hex, &hash)?;
+                embedded = embedded.saturating_add(1);
+            }
+            Err(error) => {
+                failed = failed.saturating_add(1);
+                tracing::warn!(
+                    error = %error,
+                    trace = %trace_hex,
+                    "the run is kept without a vector"
+                );
+            }
+        }
+    }
+    let vectorless = count_vectorless(store)?;
+    Ok(Sweep {
+        embedded,
+        skipped,
+        failed,
+        vectorless,
+    })
 }
 
 /// Serves until `signal` resolves, then drains.

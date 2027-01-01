@@ -1276,6 +1276,16 @@ async fn ingest_keeps_the_run_when_the_endpoint_is_dead() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    // The failure is counted, not swallowed: the run is kept vectorless and
+    // the count says so, where the health route and the sweep can see it.
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["failed"], 1, "{body}");
+    assert_eq!(body["vectorless"], 1, "{body}");
+    assert_eq!(body["embedded"], 0, "{body}");
     let runs = app
         .store
         .query("MATCH (r:Run) RETURN count(r), r.search_text")
@@ -1286,4 +1296,125 @@ async fn ingest_keeps_the_run_when_the_endpoint_is_dead() {
         .query("MATCH (r:Run) WHERE r.embedding IS NULL RETURN count(r)")
         .unwrap();
     assert_eq!(without, [["1"]], "the run is kept without a vector");
+}
+
+/// Posts one export through the router and returns the parsed
+/// acknowledgement, so the embedding counts can be asserted.
+async fn post_export_and_body(app: lattice_shell::http::App) -> serde_json::Value {
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN))
+        .body(axum::body::Body::from(super::common::export("success")))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn a_repeat_export_of_an_unchanged_run_costs_no_embedding_call() {
+    let (url, seen) = embedding_endpoint().await;
+    let app = super::common::app_with_embedding(&url);
+    let first = post_export_and_body(app.clone()).await;
+    assert_eq!(first["embedded"], 1, "{first}");
+    assert_eq!(first["skipped"], 0, "{first}");
+    assert_eq!(first["vectorless"], 0, "{first}");
+    let second = post_export_and_body(app.clone()).await;
+    assert_eq!(second["embedded"], 0, "{second}");
+    assert_eq!(second["skipped"], 1, "{second}");
+    assert_eq!(second["vectorless"], 0, "{second}");
+    // The endpoint saw exactly one input, from the first export: the second
+    // was recognised by the hash of an unchanged text and sent nothing.
+    let seen = seen.lock().await;
+    assert_eq!(seen.len(), 1, "the unchanged run was not re-embedded");
+}
+
+#[tokio::test]
+async fn the_sweep_retries_a_run_whose_embedding_failed() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead = format!("http://{}/v1", server.local_addr().unwrap());
+    drop(server); // Released: connections to it are refused.
+    // One store, two apps: the first embeds against a dead endpoint and
+    // leaves the run vectorless, the second embeds against a live one.
+    let store = lattice_shell::store::Store::open(None).unwrap();
+    let mut config = lattice_shell::config::Config::default();
+    config.auth.writer_tokens = vec![lattice_shell::config::WriterToken {
+        name: super::common::WRITER.to_string(),
+        value: super::common::TOKEN.to_string(),
+    }];
+    config.embedding.endpoint = Some(dead);
+    config.embedding.model = Some("embed-test".to_string());
+    config.embedding.timeout_seconds = 2;
+    let app = lattice_shell::http::App::new(config.clone(), store.clone()).unwrap();
+    let body = post_export_and_body(app).await;
+    assert_eq!(body["failed"], 1, "{body}");
+    let (url, seen) = embedding_endpoint().await;
+    config.embedding.endpoint = Some(url);
+    let live = lattice_shell::http::App::new(config, store).unwrap();
+    let sweep = lattice_shell::http::sweep(&live.store, live.embedder().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(sweep.embedded, 1);
+    assert_eq!(sweep.skipped, 0);
+    assert_eq!(sweep.failed, 0);
+    assert_eq!(sweep.vectorless, 0);
+    let seen = seen.lock().await;
+    assert_eq!(seen.len(), 1, "the sweep retried the failed run once");
+    // The retried run now carries its vector.
+    let with = live
+        .store
+        .query("MATCH (r:Run) WHERE r.embedding IS NOT NULL RETURN count(r)")
+        .unwrap();
+    assert_eq!(with, [["1"]]);
+}
+
+#[tokio::test]
+async fn the_sweep_skips_a_run_whose_text_is_empty_without_a_call() {
+    let (url, seen) = embedding_endpoint().await;
+    let app = super::common::app_with_embedding(&url);
+    // A run with no text at all: nothing describes it, so no input goes out.
+    app.store
+        .query(
+            "CREATE (r:Run {trace_id: 'aabbccddeeff00112233445566778899', \
+             search_text: ''})",
+        )
+        .unwrap();
+    let sweep = lattice_shell::http::sweep(&app.store, app.embedder().unwrap(), false)
+        .await
+        .unwrap();
+    assert_eq!(sweep.embedded, 0);
+    assert_eq!(sweep.skipped, 1, "empty text is skipped, not failed");
+    let seen = seen.lock().await;
+    assert_eq!(seen.len(), 0, "no empty input was sent");
+}
+
+#[tokio::test]
+async fn the_health_route_counts_the_runs_waiting_for_a_vector() {
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1", server.local_addr().unwrap());
+    drop(server); // Released: connections to it are refused.
+    let app = super::common::app_with_embedding(&url);
+    let body = post_export_and_body(app.clone()).await;
+    assert_eq!(body["vectorless"], 1, "{body}");
+    let response = axum::http::Request::get("/healthz")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "ok", "{health}");
+    assert_eq!(health["vectorless_runs"], 1, "{health}");
+    assert_eq!(health["embedding"]["configured"], true, "{health}");
 }
