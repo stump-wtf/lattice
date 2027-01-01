@@ -214,8 +214,9 @@ one to point at, because it already fronts the model providers.
 | `embedding.api_key` | unset | Sent as `Authorization: Bearer <key>`; sent only when set |
 | `embedding.timeout_seconds` | `10` | Bound on one request |
 
-With no endpoint nothing embeds and startup is unchanged. With one set,
-ingest embeds every run of each export (#7): the run's `search_text`, which
+With no endpoint or no model nothing embeds and startup is unchanged
+(an endpoint without a model logs a warning). With both set, ingest
+embeds every run of each export (#7): the run's `search_text`, which
 is its harness, model, span names and error type joined, never its message
 content, becomes a vector on the `Run` node, and `similar` searches it
 (#20, #21). A run whose embedding fails is kept without a vector and is
@@ -240,6 +241,8 @@ The endpoint carries `/v1` because the binary posts to
 
 @joestump-agent 01/01/2027 - Corrected: the paragraph said nothing called
   the provider, which stopped being true in #7. Added the apps01 values.
+@review-agent 01/01/2027 - Said both endpoint and model must be set; an
+  endpoint without a model logs a warning and stays off.
 
 ```toml
 [embedding]
