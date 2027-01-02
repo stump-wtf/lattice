@@ -62,24 +62,45 @@ CREATE FULLTEXT INDEX run_text IF NOT EXISTS FOR (r:Run) ON EACH [r.error_type, 
 #[derive(Clone)]
 pub struct Store {
     database: Database,
+    embedder: &'static str,
     writer: Arc<Mutex<()>>,
 }
 
 impl Store {
-    /// Opens a database at `path`, or in memory when `None`. In-memory is
-    /// for tests: nothing survives the close.
+    /// Opens a database at `path`, or in memory when `None`, with the
+    /// default embedding backend: the in-process hash embedder. In-memory
+    /// is for tests: nothing survives the close.
     pub fn open(path: Option<&std::path::Path>) -> Result<Self, EngramError> {
+        Self::open_with(path, None)
+    }
+
+    /// Opens a database at `path`, or in memory when `None`, installing the
+    /// embedding backend `model` names: a directory of built-in model files,
+    /// or the in-process hash embedder when `None`.
+    pub fn open_with(
+        path: Option<&std::path::Path>,
+        model: Option<&std::path::Path>,
+    ) -> Result<Self, EngramError> {
         let options = match path {
             Some(path) => Options::durable(path),
             None => Options::in_memory(),
         };
+        let (options, embedder) = crate::embedding::install(options, model)?;
         let database = Database::open(options)?;
         let store = Self {
             database,
+            embedder,
             writer: Arc::default(),
         };
         store.migrate()?;
         Ok(store)
+    }
+
+    /// The name `ai.text.embed` statements on this store call: the built-in
+    /// model's when a model directory was given, the hash embedder's
+    /// otherwise.
+    pub fn embedder(&self) -> &'static str {
+        self.embedder
     }
 
     /// Applies the schema.

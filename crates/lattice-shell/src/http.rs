@@ -50,7 +50,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 
 use crate::config::Config;
-use crate::embedding::{Embedder, NodeKey, embed_and_store};
+use crate::embedding::embed_run_statement;
 use crate::error::{Code, Error};
 use crate::otel::{self, Trace};
 use crate::store::{Store, Writes};
@@ -90,15 +90,12 @@ pub struct App {
     /// The reader credential, when one is configured. Seeded once, like the
     /// writer digests, so every read route compares against the same digest.
     reader: Option<ReaderDigest>,
-    /// The embedding endpoint, when one is configured. Shared by every
-    /// clone, so the breaker counts failures across requests.
-    embedder: Option<Arc<Embedder>>,
 }
 
 impl App {
     /// Builds the app and precomputes one digest per configured writer token.
     // Governing: ADR-0004, REQ-001
-    pub fn new(config: Config, store: Store) -> Result<Self, crate::embedding::EmbedError> {
+    pub fn new(config: Config, store: Store) -> Self {
         let writers = config
             .auth
             .writer_tokens
@@ -116,15 +113,13 @@ impl App {
             .map(|value| ReaderDigest {
                 digest: digest(value),
             });
-        let embedder = Embedder::from_config(&config.embedding)?.map(Arc::new);
-        Ok(Self {
+        Self {
             config,
             store,
             stop: CancellationToken::new(),
             writers,
             reader,
-            embedder,
-        })
+        }
     }
 }
 
@@ -329,8 +324,7 @@ async fn traces(
     let encoding = encoding(&headers)?;
     let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
-    let (traces, writes) =
-        project(app.store.clone(), grouped, &writer, app.embedder.as_deref()).await?;
+    let (traces, writes) = project(app.store.clone(), grouped, &writer).await?;
     Ok(Json(Accepted {
         traces,
         written: writes.written,
@@ -512,7 +506,6 @@ pub async fn project(
     store: Store,
     traces: Vec<Trace>,
     writer: &str,
-    embedder: Option<&Embedder>,
 ) -> Result<(usize, Writes), Error> {
     let n = traces.len();
     let writer_for_write = writer.to_string();
@@ -538,9 +531,7 @@ pub async fn project(
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(|_| Error::DatabaseTimeout)?
     .map_err(Error::Database)?;
-    if let Some(embedder) = embedder {
-        embed_runs(&store, &traces, embedder).await?;
-    }
+    embed_runs(&store, &traces).await?;
     tracing::info!(
         writer = writer,
         traces = n,
@@ -552,14 +543,12 @@ pub async fn project(
 }
 
 /// Puts a vector on every run just written, from the run's own text: what
-/// the fulltext index covers and the vector describes. A failing endpoint
-/// keeps the run without its vector: the breaker and the client timeout are
-/// why the request still answers, and a run without a vector is searchable
-/// by text alone.
-async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Result<(), Error> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
+/// the fulltext index covers and the vector describes. The embedding runs
+/// in the engine, through `ai.text.embed`, so there is no endpoint to fail;
+/// if the statement is refused the run is kept without its vector, still
+/// searchable by text alone.
+async fn embed_runs(store: &Store, traces: &[Trace]) -> Result<(), Error> {
+    let statement = embed_run_statement(store.embedder());
     let mut session = store.session().map_err(Error::Database)?;
     for trace in traces {
         let trace_hex = trace
@@ -568,44 +557,20 @@ async fn embed_runs(store: &Store, traces: &[Trace], embedder: &Embedder) -> Res
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect::<String>();
-        let node = NodeKey {
-            label: "Run",
-            key: "trace_id",
-            value: &trace_hex,
-        };
-        let text = run_text(&mut session, &trace_hex)?;
-        match embed_and_store(embedder, &mut session, &node, &text, now).await {
-            Ok(()) => {}
-            Err(error) => {
-                tracing::warn!(
-                    error = %error,
-                    trace = %trace_hex,
-                    "the run is kept without a vector"
-                );
-            }
+        let result = session
+            .run(&statement, [("trace", Param::from(trace_hex.clone()))])
+            .map(|rows| {
+                rows.summary();
+            });
+        if let Err(error) = result {
+            tracing::warn!(
+                error = %error,
+                trace = %trace_hex,
+                "the run is kept without a vector"
+            );
         }
     }
     Ok(())
-}
-
-/// The run's text as the graph holds it: harness, model, span names and
-/// error type, folded by `write_trace`.
-fn run_text(session: &mut engram::Session, trace_hex: &str) -> Result<String, Error> {
-    let mut rows = session
-        .run(
-            "MATCH (r:Run {trace_id: $trace}) RETURN r.search_text",
-            [("trace", Param::from(trace_hex.to_string()))],
-        )
-        .map_err(Error::Database)?;
-    let mut text = String::new();
-    for row in rows.by_ref() {
-        let row = row.map_err(Error::Database)?;
-        if let Some(value) = row.str(0) {
-            text = value.to_string();
-        }
-    }
-    rows.summary();
-    Ok(text)
 }
 
 /// Serves until `signal` resolves, then drains.

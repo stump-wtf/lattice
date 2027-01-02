@@ -10,6 +10,7 @@ checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
  "const-random",
+ "getrandom 0.3.4",
  "getrandom 0.4.4",
  "once_cell",
  "version_check",
@@ -828,8 +829,8 @@ checksum = "34aa73646ffb006b8f5147f3dc182bd4bcb190227ce861fc4a4844bf8e3cb2c0"
 
 [[package]]
 name = "engram"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "engram-authz",
  "engram-bolt",
@@ -845,8 +846,8 @@ dependencies = [
 
 [[package]]
 name = "engram-audit"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "engram-crypto",
  "engram-key",
@@ -857,8 +858,8 @@ dependencies = [
 
 [[package]]
 name = "engram-authz"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "argon2",
  "engram-crypto",
@@ -870,8 +871,8 @@ dependencies = [
 
 [[package]]
 name = "engram-bao"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "base64 0.23.1",
  "engram-crypto",
@@ -887,8 +888,8 @@ dependencies = [
 
 [[package]]
 name = "engram-bolt"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "blake3",
  "engram-audit",
@@ -904,8 +905,8 @@ dependencies = [
 
 [[package]]
 name = "engram-crypto"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -917,22 +918,35 @@ dependencies = [
 
 [[package]]
 name = "engram-cypher"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "engram-observe",
  "engram-proc",
  "getrandom 0.2.17",
  "regex",
  "regex-syntax",
+ "ring",
  "tz-rs",
  "tzdb",
+ "unicode-normalization",
+]
+
+[[package]]
+name = "engram-embed"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
+dependencies = [
+ "regex-syntax",
+ "serde",
+ "serde_json",
+ "unicode-normalization",
 ]
 
 [[package]]
 name = "engram-graph"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -947,16 +961,16 @@ dependencies = [
 
 [[package]]
 name = "engram-key"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "engram-observe",
 ]
 
 [[package]]
 name = "engram-keystore"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "argon2",
  "blahaj",
@@ -972,8 +986,8 @@ dependencies = [
 
 [[package]]
 name = "engram-log"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "blake3",
  "engram-key",
@@ -982,13 +996,13 @@ dependencies = [
 
 [[package]]
 name = "engram-observe"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 
 [[package]]
 name = "engram-oidc"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "base64 0.23.1",
  "engram-authz",
@@ -1007,13 +1021,13 @@ dependencies = [
 
 [[package]]
 name = "engram-proc"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 
 [[package]]
 name = "engram-server"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "arc-swap",
  "arrow-array",
@@ -1026,6 +1040,7 @@ dependencies = [
  "engram-bolt",
  "engram-crypto",
  "engram-cypher",
+ "engram-embed",
  "engram-graph",
  "engram-key",
  "engram-keystore",
@@ -1053,8 +1068,8 @@ dependencies = [
 
 [[package]]
 name = "engram-store"
-version = "0.3.1"
-source = "git+https://github.com/dsamford/engram?tag=v0.3.1#996cb562e96eb3e775f8e3c9471995da0c650dc0"
+version = "0.3.2"
+source = "git+https://github.com/dsamford/engram?tag=v0.3.2#8246e1a5a7f0313affdb1c6beaf1724422d303f5"
 dependencies = [
  "arc-swap",
  "blake3",
@@ -2722,7 +2737,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.4",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
@@ -3121,6 +3136,15 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-normalization"
+version = "0.1.25"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5fd4f6878c9cb28d874b009da9e8d183b5abc80117c40bbd187a1fde336be6e8"
+dependencies = [
+ "tinyvec",
+]
 
 [[package]]
 name = "untrusted"

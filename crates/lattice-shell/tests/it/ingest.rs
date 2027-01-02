@@ -9,6 +9,7 @@
 //!   search after writes finds the run, a scripted endpoint stores vectors
 //!   and a dead one keeps the run.
 use axum::http::StatusCode;
+use engram::Embedder as _;
 use lattice_shell::config::Config;
 use lattice_shell::otel::{self, Trace};
 use lattice_shell::store::Store;
@@ -1165,72 +1166,25 @@ fn a_search_after_writes_finds_the_run() {
     store.close().unwrap();
 }
 
-/// A local endpoint that answers every request with one vector, `[1, 2, 3]`,
-/// for the single input. Answers what it saw: each request body.
-async fn embedding_endpoint() -> (
-    String,
-    std::sync::Arc<tokio::sync::Mutex<Vec<serde_json::Value>>>,
-) {
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", server.local_addr().unwrap());
-    let seen = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::new()));
-    let log = std::sync::Arc::clone(&seen);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = server.accept().await {
-            let log = std::sync::Arc::clone(&log);
-            tokio::spawn(async move {
-                let mut bytes = Vec::new();
-                let mut buffer = [0u8; 4096];
-                // Read the head, then the body it names.
-                let (head_end, length) = loop {
-                    if let Some(at) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&bytes[..at]).to_string();
-                        let length = head
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().ok())?
-                            })
-                            .unwrap_or(0);
-                        break (at + 4, length);
-                    }
-                    let read = match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(read) => read,
-                    };
-                    bytes.extend_from_slice(&buffer[..read]);
-                };
-                while bytes.len() < head_end + length {
-                    let read = match stream.read(&mut buffer).await {
-                        Ok(0) | Err(_) => return,
-                        Ok(read) => read,
-                    };
-                    bytes.extend_from_slice(&buffer[..read]);
-                }
-                let body: serde_json::Value =
-                    serde_json::from_slice(&bytes[head_end..]).unwrap_or_default();
-                log.lock().await.push(body);
-                let text = serde_json::json!({"data": [
-                    {"index": 0, "embedding": [1.0, 2.0, 3.0]}
-                ]})
-                .to_string();
-                let answer = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{text}",
-                    text.len()
-                );
-                let _ = stream.write_all(answer.as_bytes()).await;
-                let _ = stream.shutdown().await;
-            });
-        }
-    });
-    (url, seen)
+/// The vector a run's folded text hashes to, as the query literal the
+/// dense index takes: the same hash embedder the app installs.
+fn hashed_query_vector(text: &str) -> String {
+    let embedder = engram::embed::HashEmbedder::new(lattice_shell::embedding::HASH_DIMENSIONS);
+    let vectors = embedder.embed(&[text.to_string()], None).unwrap().vectors;
+    let vector = &vectors[0];
+    format!(
+        "[{}]",
+        vector
+            .iter()
+            .map(|value| value.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
 }
 
 #[tokio::test]
-async fn ingest_stores_the_vector_from_a_scripted_endpoint() {
-    let (url, seen) = embedding_endpoint().await;
-    let app = super::common::app_with_embedding(&url);
+async fn ingest_embeds_the_run_in_process_without_a_network_endpoint() {
+    let app = super::common::app_with_embedding();
     let response = axum::http::Request::post("/v1/traces")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {}", super::common::TOKEN))
@@ -1240,50 +1194,51 @@ async fn ingest_stores_the_vector_from_a_scripted_endpoint() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let seen = seen.lock().await;
-    let request = seen.first().unwrap();
-    let input = request["input"].as_array().unwrap();
-    assert_eq!(input.len(), 1);
-    let text = input[0].as_str().unwrap();
-    assert!(text.contains("crush"), "{text}");
-    assert!(text.contains("agent.run"), "{text}");
-    assert!(text.contains("tool.call"), "{text}");
-    assert!(text.contains("TimeoutError"), "{text}");
-    drop(seen);
-    // The run carries its vector: the endpoint's [1, 2, 3] is the nearest.
+    // The run carries its vector: 384 dimensions, from the hash embedder
+    // Engram runs inside the engine — no endpoint was ever contacted.
+    let sizes = app
+        .store
+        .query("MATCH (r:Run) RETURN size(r.embedding)")
+        .unwrap();
+    assert_eq!(sizes, [["384"]]);
+    let without = app
+        .store
+        .query("MATCH (r:Run) WHERE r.embedding IS NULL RETURN count(r)")
+        .unwrap();
+    assert_eq!(without, [["0"]]);
+    // The vector describes the run's folded text: hashing that same text
+    // outside the engine answers the vector the index holds, and the run
+    // is its own nearest neighbour.
+    let text = "crush agent.run tool.call TimeoutError";
     let nearest = app
         .store
-        .query(
-            "CALL db.index.vector.queryNodes('run_embedding', 1, [1.0, 2.0, 3.0]) YIELD node, score \
+        .query(&format!(
+            "CALL db.index.vector.queryNodes('run_embedding', 1, {}) YIELD node, score \
              RETURN node.trace_id",
-        )
+            hashed_query_vector(text)
+        ))
         .unwrap();
     assert_eq!(nearest, [["0102030405060708090a0b0c0d0e0f10"]]);
 }
 
 #[tokio::test]
-async fn ingest_keeps_the_run_when_the_endpoint_is_dead() {
-    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/v1", server.local_addr().unwrap());
-    drop(server); // Released: connections to it are refused.
-    let app = super::common::app_with_embedding(&url);
-    let response = axum::http::Request::post("/v1/traces")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", super::common::TOKEN))
-        .body(axum::body::Body::from(super::common::export("success")))
-        .unwrap();
-    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app.clone()), response)
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+async fn a_second_export_does_not_embed_the_run_again() {
+    let app = super::common::app_with_embedding();
+    for _ in 0..2 {
+        let response = axum::http::Request::post("/v1/traces")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", super::common::TOKEN))
+            .body(axum::body::Body::from(super::common::export("success")))
+            .unwrap();
+        let response =
+            tower::ServiceExt::oneshot(lattice_shell::http::router(app.clone()), response)
+                .await
+                .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
     let runs = app
         .store
-        .query("MATCH (r:Run) RETURN count(r), r.search_text")
+        .query("MATCH (r:Run) RETURN count(r), size(r.embedding)")
         .unwrap();
-    assert_eq!(runs, [["1", "crush agent.run tool.call TimeoutError"]]);
-    let without = app
-        .store
-        .query("MATCH (r:Run) WHERE r.embedding IS NULL RETURN count(r)")
-        .unwrap();
-    assert_eq!(without, [["1"]], "the run is kept without a vector");
+    assert_eq!(runs, [["1", "384"]]);
 }

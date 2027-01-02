@@ -3,3 +3,4 @@
 *.engram/
 proptest-regressions/
 /.claude/worktrees/
+.crush/

@@ -129,42 +129,16 @@ impl std::str::FromStr for MessageContent {
     }
 }
 
-/// The embedding provider. Off until an endpoint is set.
-#[derive(Clone, PartialEq, Serialize, Deserialize)]
+/// The embedding provider: Engram 0.3.2's `ai.text.embed`, in-process.
+/// Unset `model` means the hash embedder, which answers in-process with no
+/// network and no download, so every run is embedded by default.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Embedding {
-    /// Base URL of an OpenAI-shaped embeddings API, LiteLLM's for example
-    /// (`http://litellm:4000/v1`). Unset means nothing embeds.
-    pub endpoint: Option<String>,
-    /// The model name the endpoint serves.
-    pub model: Option<String>,
-    /// The bearer token for the endpoint. Never printed.
-    #[serde(serialize_with = "redact")]
-    pub api_key: Option<String>,
-    /// How long one request may take.
-    pub timeout_seconds: u64,
-}
-
-impl std::fmt::Debug for Embedding {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Embedding")
-            .field("endpoint", &self.endpoint)
-            .field("model", &self.model)
-            .field("api_key", &self.api_key.as_ref().map(|_| "***"))
-            .field("timeout_seconds", &self.timeout_seconds)
-            .finish()
-    }
-}
-
-impl Default for Embedding {
-    fn default() -> Self {
-        Self {
-            endpoint: None,
-            model: None,
-            api_key: None,
-            timeout_seconds: 10,
-        }
-    }
+    /// Directory holding a built-in Engram embedding model, one of the
+    /// granite models `engram-server embed-model show` lists. Unset means
+    /// the in-process hash embedder.
+    pub model: Option<PathBuf>,
 }
 
 /// Writes the key's presence, never the key: `check-config` prints the
@@ -258,17 +232,8 @@ impl Config {
         if let Some(value) = pick(&env, "EVAL__AGENT_ATTRIBUTE")? {
             config.eval.agent_attribute = value;
         }
-        if let Some(value) = pick(&env, "EMBEDDING__ENDPOINT")? {
-            config.embedding.endpoint = Some(value);
-        }
-        if let Some(value) = pick(&env, "EMBEDDING__MODEL")? {
-            config.embedding.model = Some(value);
-        }
-        if let Some(value) = pick(&env, "EMBEDDING__API_KEY")? {
-            config.embedding.api_key = Some(value);
-        }
-        if let Some(value) = pick(&env, "EMBEDDING__TIMEOUT_SECONDS")? {
-            config.embedding.timeout_seconds = value;
+        if let Some(value) = pick::<String>(&env, "EMBEDDING__MODEL")? {
+            config.embedding.model = Some(PathBuf::from(value));
         }
         if let Some(value) = pick(&env, "OTEL__MESSAGE_CONTENT")? {
             config.otel.message_content = value;
@@ -357,16 +322,12 @@ impl Config {
                 message: parse_message(&text, &source),
             },
         })?;
-        config.embedding.endpoint = non_empty(config.embedding.endpoint);
-        config.embedding.model = non_empty(config.embedding.model);
-        config.embedding.api_key = non_empty(config.embedding.api_key);
+        config.embedding.model = config
+            .embedding
+            .model
+            .filter(|path| !path.as_os_str().is_empty());
         Ok(config)
     }
-}
-
-/// Reads an optional string from the file, treating one that is blank as unset.
-fn non_empty(value: Option<String>) -> Option<String> {
-    value.filter(|text| !text.trim().is_empty())
 }
 
 /// Describes a parse failure without the source line it points at, which may
@@ -472,40 +433,23 @@ mod tests {
     }
 
     #[test]
-    fn the_embedding_section_is_off_by_default() {
+    fn the_embedding_section_is_the_hash_embedder_by_default() {
         let config = Config::resolve(None, no_env).unwrap();
         assert_eq!(config.embedding, Embedding::default());
-        assert_eq!(config.embedding.endpoint, None);
-        assert_eq!(config.embedding.timeout_seconds, 10);
+        assert_eq!(config.embedding.model, None);
     }
 
     #[test]
     fn the_embedding_variables_and_file_set_their_keys() {
         let env = |name: &str| match name {
-            "LATTICE_EMBEDDING__ENDPOINT" => Some("http://litellm:4000/v1".to_string()),
-            "LATTICE_EMBEDDING__MODEL" => Some("embed-model".to_string()),
-            "LATTICE_EMBEDDING__API_KEY" => Some("sk-test".to_string()),
-            "LATTICE_EMBEDDING__TIMEOUT_SECONDS" => Some("3".to_string()),
+            "LATTICE_EMBEDDING__MODEL" => Some("/models/granite-small".to_string()),
             _ => None,
         };
         let config = Config::resolve(None, env).unwrap();
         assert_eq!(
-            config.embedding.endpoint.as_deref(),
-            Some("http://litellm:4000/v1")
+            config.embedding.model,
+            Some(PathBuf::from("/models/granite-small"))
         );
-        assert_eq!(config.embedding.model.as_deref(), Some("embed-model"));
-        assert_eq!(config.embedding.api_key.as_deref(), Some("sk-test"));
-        assert_eq!(config.embedding.timeout_seconds, 3);
-    }
-
-    #[test]
-    fn the_embedding_key_is_never_printed() {
-        let config = Embedding {
-            api_key: Some("sk-test".to_string()),
-            ..Embedding::default()
-        };
-        assert!(!format!("{config:?}").contains("sk-test"));
-        assert!(!toml::to_string(&config).unwrap().contains("sk-test"));
     }
 
     #[test]
@@ -640,16 +584,16 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_embedding_endpoint_is_unset() {
+    fn an_empty_embedding_model_is_unset() {
         let env = |name: &str| {
-            if name == "LATTICE_EMBEDDING__ENDPOINT" {
+            if name == "LATTICE_EMBEDDING__MODEL" {
                 Some(String::new())
             } else {
                 None
             }
         };
         let config = Config::resolve(None, env).unwrap();
-        assert_eq!(config.embedding.endpoint, None);
+        assert_eq!(config.embedding.model, None);
     }
 
     #[test]
@@ -657,14 +601,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("lattice-cfg-blank-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("blank.toml");
-        let config_text = "[embedding]\nendpoint = \"\"\nmodel = \" \"\napi_key = \"\"\n";
+        let config_text = "[embedding]\nmodel = \" \"\n";
         std::fs::write(&path, config_text).unwrap();
         let config = Config::resolve(Some(&path), no_env).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(config.embedding.endpoint, None);
         assert_eq!(config.embedding.model, None);
-        assert_eq!(config.embedding.api_key, None);
-        assert_eq!(config.embedding.timeout_seconds, 10);
     }
 
     #[test]

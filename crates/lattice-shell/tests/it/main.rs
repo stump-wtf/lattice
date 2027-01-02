@@ -60,7 +60,7 @@ mod common {
                 value: (*value).to_string(),
             })
             .collect();
-        App::new(config, Store::open(None).unwrap()).unwrap()
+        App::new(config, Store::open(None).unwrap())
     }
 
     /// An `App` with one writer token and the reader token, so the write and
@@ -72,7 +72,7 @@ mod common {
             value: TOKEN.to_string(),
         }];
         config.auth.reader_token = Some(READER_TOKEN.to_string());
-        App::new(config, Store::open(None).unwrap()).unwrap()
+        App::new(config, Store::open(None).unwrap())
     }
 
     /// An `App` with the given message-content policy.
@@ -82,18 +82,10 @@ mod common {
         app
     }
 
-    /// An `App` whose embedding endpoint is `endpoint`, served by the model
-    /// `embed-test`, with a two-second call timeout.
-    pub fn app_with_embedding(endpoint: &str) -> App {
-        let mut config = Config::default();
-        config.auth.writer_tokens = vec![WriterToken {
-            name: WRITER.to_string(),
-            value: TOKEN.to_string(),
-        }];
-        config.embedding.endpoint = Some(endpoint.to_string());
-        config.embedding.model = Some("embed-test".to_string());
-        config.embedding.timeout_seconds = 2;
-        App::new(config, Store::open(None).unwrap()).unwrap()
+    /// An `App` whose runs are embedded in-process, by the hash embedder
+    /// Engram ships: no network endpoint, no download.
+    pub fn app_with_embedding() -> App {
+        app_with_reader()
     }
 
     /// A two-span trace whose root carries the three run markers.
