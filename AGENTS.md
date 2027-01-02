@@ -73,10 +73,12 @@ An empty variable is unset. Unknown keys are refused.
 
 `otel.message_content` (`LATTICE_OTEL__MESSAGE_CONTENT`) is `keep` by default
 or `strip`; an unknown value fails at startup. Credential-like keys and HTTP
-request header prefixes are always emptied. Under `keep`, message-content
-attributes are serialized as JSON on `Span.message_content`; under `strip`
-their values are emptied before projection. Stored content remains until the
-operator deletes the data directory.
+request and response header prefixes are always emptied. Under `keep`,
+message-content attributes are serialized as JSON on `Span.message_content`;
+under `strip` their values are emptied before projection. Stored content
+remains until the operator deletes the data directory. The governed key lists
+live beside their rule in `crates/lattice-shell/src/otel.rs`, and
+`docs/openspec/specs/otel/spec.md` names them.
 
 `auth.writer_tokens` is a list of named bearer tokens for the trace receiver;
 `LATTICE_AUTH__WRITER_TOKENS` overrides it with a JSON array of

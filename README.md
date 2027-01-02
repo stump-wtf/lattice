@@ -244,9 +244,15 @@ score runs later. `strip` empties those values before projection.
 | `strip` | Emptied before projection; no `message_content` property is created | Always emptied |
 
 Message-content keys are `gen_ai.input_messages`, `gen_ai.output_messages`,
-`gen_ai.prompt`, `gen_ai.completion`, `prompt`, `completion`, `messages`,
-`input`, and `output`. Credential-like keys are `authorization`, `api_key`,
-`headers`, and every `http.request.header.*` or `http.request.headers.*` key;
+`gen_ai.prompt`, `gen_ai.completion`, `gen_ai.system_instructions`, `prompt`,
+`completion`, `messages`, `input`, `output`, `tool.input`, `tool_input`,
+`input.value`, `tool.output`, `user_prompt`, `new_context`,
+`response.model_output`, `system_prompt_preview`, `user_system_prompt`,
+`system_reminders`, `llm_request.context`, and `error`, plus every key under
+`gen_ai.prompt.` or `gen_ai.completion.` — the conventions index a conversation
+as `gen_ai.prompt.0.content`. Credential-like keys are `authorization`,
+`api_key`, `api-key`, `x-api-key`, `headers`, and `db.statement`, and every
+`http.request.header.`, `http.request.headers.` or `http.response.header.` key;
 no setting turns that rule off. An unknown policy value fails at startup.
 
 ```toml

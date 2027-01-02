@@ -4,9 +4,10 @@
 
 ### REQ-001: Credential-like attributes are always emptied
 
-The system SHALL empty the values of `authorization`, `api_key`, `headers`,
-and every key under `http.request.header.` or `http.request.headers.` on spans
-and resources before projection. No setting SHALL disable this rule.
+The system SHALL empty the values of `authorization`, `api_key`, `api-key`,
+`x-api-key`, `headers`, and `db.statement`, and every key under
+`http.request.header.`, `http.request.headers.` or `http.response.header.` on
+spans and resources before projection. No setting SHALL disable this rule.
 
 #### Scenario: secrets under keep
 
@@ -23,12 +24,18 @@ and resources before projection. No setting SHALL disable this rule.
 ### REQ-002: Message content is governed by one policy
 
 The system SHALL govern `gen_ai.input_messages`, `gen_ai.output_messages`,
-`gen_ai.prompt`, `gen_ai.completion`, `prompt`, `completion`, `messages`,
-`input`, and `output` with `otel.message_content`, whose values are `keep` and
-`strip`. The default SHALL be `keep`. An unknown value SHALL fail at startup.
-Under `keep`, the system SHALL serialize kept message attributes from the span
-and its resource as JSON on `Span.message_content`. Under `strip`, it SHALL
-empty those values before projection and create no content property.
+`gen_ai.prompt`, `gen_ai.completion`, `gen_ai.system_instructions`, `prompt`,
+`completion`, `messages`, `input`, `output`, `tool.input`, `tool_input`,
+`input.value`, `tool.output`, `user_prompt`, `new_context`,
+`response.model_output`, `system_prompt_preview`, `user_system_prompt`,
+`system_reminders`, `llm_request.context`, and `error`, and every key under
+`gen_ai.prompt.` or `gen_ai.completion.`, with `otel.message_content`, whose
+values are `keep` and `strip`. The default SHALL be `keep`. An unknown value
+SHALL fail at startup. Under `keep`, the system SHALL serialize kept message
+attributes from the span and its resource as JSON on `Span.message_content`.
+Under `strip`, it SHALL empty those values before projection and create no
+content property. Facts carried beside content, such as `gen_ai.request.model`,
+token counts and `error.type`, SHALL survive either policy.
 
 #### Scenario: keep
 
@@ -42,6 +49,18 @@ empty those values before projection and create no content property.
   `strip`
 - **THEN** the values are emptied before projection and the span has no
   `message_content` property
+
+#### Scenario: indexed conversation entries under strip
+
+- **WHEN** an export carries `gen_ai.prompt.0.content` or
+  `gen_ai.completion.0.text` and the policy is `strip`
+- **THEN** the value is emptied, since the entry is governed by its prefix
+
+#### Scenario: facts beside stripped content
+
+- **WHEN** an export carries `gen_ai.request.model`, token counts and
+  `error.type` beside message content and the policy is `strip`
+- **THEN** those facts are kept and the run describes itself with them
 
 #### Scenario: an unknown policy
 
