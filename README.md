@@ -380,3 +380,6 @@ permanent. Nothing publishes, so the names are for this workspace only.
 
 MIT. Engram is MIT; the `engram` crate is not on crates.io, so it is a git
 dependency pinned by tag.
+
+# @joestump-agent 01/02/2027 - A CI note: the first post-#34 main image run was
+# lost to a runner disk incident, so a no-op commit retakes the sha- tag.
