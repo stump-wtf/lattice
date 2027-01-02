@@ -98,6 +98,14 @@ on the `ingested` log line and as `Run.writer_name`. `lattice show` and
 `similar` take `--url` and `--token` to read through a running server, which
 is how a run is read back while `serve` holds the data directory.
 
+`[models.<role>]` (ADR-0006, `src/models.rs`) binds a model to a role
+with a `kind` (`embedding`, `guard`, `typed-decision`, `generative`) and an
+`egress` (`local`/`hosted`). Every client returns a typed `NoAnswer` on a
+timeout, an open breaker, unparseable output or a schema failure, never a
+default verdict. `[models.embedding]` is copied into `[embedding]`; both set
+to different models is refused. `check-config` ends with a comment listing
+hosted roles.
+
 ## Tests
 
 - `tests/it/main.rs` is one binary with a module per surface: `http`

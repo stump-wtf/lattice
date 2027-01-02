@@ -295,7 +295,8 @@ Layered, each layer overriding the one before:
    `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
    `LATTICE_OTEL__MESSAGE_CONTENT`,
    `LATTICE_HOOK__ENDPOINT`, `LATTICE_HOOK__TOKEN`, `LATTICE_HOOK__AGENT`,
-   `LATTICE_HOOK__TIMEOUT_SECONDS`.
+   `LATTICE_HOOK__TIMEOUT_SECONDS`, and
+   `LATTICE_MODELS__<ROLE>__<FIELD>` for each model role.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
@@ -354,6 +355,47 @@ The endpoint carries `/v1` because the binary posts to
 endpoint = "http://litellm:4000/v1"
 model = "text-embedding-3-small"
 ```
+
+### Model roles
+
+@joestump 01/01/2027 - Added with issue #41 (ADR-0006).
+
+Each job a model does is a role, configured as `[models.<role>]`. The roles
+are `embedding`, `scrub`, `security`, `judge` and `extract`; the `kind` says
+how the model is called and parsed, and each role accepts only the kinds
+ADR-0006 lists for it (`extract` is always `generative`). Every kind speaks
+OpenAI-shaped HTTP (`{endpoint}/chat/completions`, or `/embeddings` for
+`embedding`) with the embedding client's timeout and breaker.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `kind` | required | `embedding`, `guard`, `typed-decision` or `generative` |
+| `endpoint` | required | Base URL, e.g. `http://litellm:4000/v1` |
+| `model` | required | Model name the endpoint serves |
+| `egress` | required | `local` or `hosted`: whether content leaves the fleet |
+| `api_key` | unset | Sent as `Authorization: Bearer <key>`; printed as `"***"` |
+| `timeout_seconds` | `10` | Bound on one request; zero is refused |
+
+```toml
+[models.scrub]
+kind = "guard"
+endpoint = "https://litellm.stump.rocks/v1"
+model = "shieldstral-1.0-3b"
+egress = "local"
+```
+
+Each field also reads from `LATTICE_MODELS__<ROLE>__<FIELD>`, e.g.
+`LATTICE_MODELS__SCRUB__MODEL`; a role set only from the environment needs
+`KIND`, `ENDPOINT`, `MODEL` and `EGRESS`. A timeout, an open breaker, an
+answer that does not parse or one that fails its schema is a typed "no
+answer", never a default verdict. `lattice check-config` ends with a comment
+naming every role whose `egress` is `hosted`.
+
+`[embedding]` keeps working and is the same setting as `[models.embedding]`
+(`kind = "embedding"`): a `[models.embedding]` section is copied into
+`[embedding]`. Setting both to different models is refused at startup. To
+migrate, move the keys under `[models.embedding]` and add `kind` and
+`egress`.
 
 ## Verification
 
