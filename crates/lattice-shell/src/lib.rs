@@ -9,6 +9,7 @@
 //! @joestump 01/01/2027 - Added the run-outcome hook with issue #26: the
 //!   first producer of the task outcome marker, from Claude Code's Stop and
 //!   SessionEnd events.
+//! @joestump 01/01/2027 - Added the memory store with issue #42.
 pub mod config;
 pub mod embedding;
 pub mod engram;
@@ -16,5 +17,6 @@ pub mod error;
 pub mod eval;
 pub mod hook;
 pub mod http;
+pub mod memory;
 pub mod otel;
 pub mod store;

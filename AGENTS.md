@@ -107,7 +107,10 @@ is how a run is read back while `serve` holds the data directory.
   property allowlist), `protobuf` (JSON/protobuf parity, policy and refusals),
   `cli` (the built binary: exit codes, streams,
   `--help` snapshots, loopback startup rule, captured-output secret checks,
-  unknown policy startup failure), `parse` (proptest: no input panics).
+  unknown policy startup failure), `parse` (proptest: no input panics),
+  `memory` (the memory store with a fake embedder: entities, supersession,
+  search and its walk, and no read, search, write or merge crossing a
+  namespace).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on

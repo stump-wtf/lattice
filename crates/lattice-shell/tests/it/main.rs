@@ -10,6 +10,7 @@
 //!   build apps with zero, one or many tokens.
 //! @joestump 12/29/2026 - Added the protobuf surface: encoding parity,
 //!   shared policy, projection and refusal cases.
+//! @joestump 01/01/2027 - Added the memory store surface with issue #42.
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -23,6 +24,7 @@ mod gates;
 mod hook;
 mod http;
 mod ingest;
+mod memory;
 mod parse;
 mod protobuf;
 
