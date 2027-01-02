@@ -1242,3 +1242,100 @@ async fn a_second_export_does_not_embed_the_run_again() {
         .unwrap();
     assert_eq!(runs, [["1", "384"]]);
 }
+
+/// Posts one export through the router and returns the parsed
+/// acknowledgement, so the embedding counts can be asserted.
+async fn post_export_and_body(app: lattice_shell::http::App) -> serde_json::Value {
+    let response = axum::http::Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {}", super::common::TOKEN))
+        .body(axum::body::Body::from(super::common::export("success")))
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn a_repeat_export_of_an_unchanged_run_costs_no_embedding_call() {
+    let app = super::common::app_with_embedding();
+    let first = post_export_and_body(app.clone()).await;
+    assert_eq!(first["embedded"], 1, "{first}");
+    assert_eq!(first["skipped"], 0, "{first}");
+    assert_eq!(first["vectorless"], 0, "{first}");
+    let second = post_export_and_body(app.clone()).await;
+    assert_eq!(second["embedded"], 0, "{second}");
+    assert_eq!(second["skipped"], 1, "{second}");
+    assert_eq!(second["vectorless"], 0, "{second}");
+}
+
+#[tokio::test]
+async fn the_sweep_embeds_a_run_left_without_a_vector() {
+    let app = super::common::app_with_embedding();
+    // A run with text but no vector: exactly what a failed write leaves.
+    app.store
+        .query(
+            "CREATE (r:Run {trace_id: 'aabbccddeeff00112233445566778899', \
+             search_text: 'crush agent.run tool.call'})",
+        )
+        .unwrap();
+    let sweep = lattice_shell::http::sweep(&app.store, false).await.unwrap();
+    assert_eq!(sweep.embedded, 1);
+    assert_eq!(sweep.skipped, 0);
+    assert_eq!(sweep.failed, 0);
+    assert_eq!(sweep.vectorless, 0);
+    // The swept run now carries its vector.
+    let with = app
+        .store
+        .query("MATCH (r:Run) WHERE r.embedding IS NOT NULL RETURN count(r)")
+        .unwrap();
+    assert_eq!(with, [["1"]]);
+}
+
+#[tokio::test]
+async fn the_sweep_skips_a_run_whose_text_is_empty() {
+    let app = super::common::app_with_embedding();
+    // A run with no text at all: nothing describes it.
+    app.store
+        .query(
+            "CREATE (r:Run {trace_id: 'aabbccddeeff00112233445566778899', \
+             search_text: ''})",
+        )
+        .unwrap();
+    let sweep = lattice_shell::http::sweep(&app.store, false).await.unwrap();
+    assert_eq!(sweep.embedded, 0);
+    assert_eq!(sweep.skipped, 1, "empty text is skipped, not failed");
+}
+
+#[tokio::test]
+async fn the_health_route_counts_the_runs_waiting_for_a_vector() {
+    let app = super::common::app_with_embedding();
+    // A run with text but no vector: one waiting for its embedding.
+    app.store
+        .query(
+            "CREATE (r:Run {trace_id: 'aabbccddeeff00112233445566778899', \
+             search_text: 'crush agent.run tool.call'})",
+        )
+        .unwrap();
+    let response = axum::http::Request::get("/healthz")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = tower::ServiceExt::oneshot(lattice_shell::http::router(app), response)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = http_body_util::BodyExt::collect(response.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    let health: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(health["status"], "ok", "{health}");
+    assert_eq!(health["vectorless_runs"], 1, "{health}");
+    assert_eq!(health["embedding"]["in_process"], true, "{health}");
+}

@@ -89,6 +89,10 @@ take `--url` to call them. This revisits the earlier stance that a reader API
 is deliberately not built: it is now built, as one decision, inside the same
 receiver.
 
+PR #35 adds a third read route, `GET /v1/runs?limit=N`, under the same reader
+token: it lists runs newest first so a read-only UI can enumerate them without
+already knowing a trace id, and each element is a `GET /v1/runs/{trace}` body.
+
 ## Pros and Cons of the Options
 
 ### No authentication on a private network

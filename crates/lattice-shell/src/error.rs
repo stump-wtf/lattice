@@ -15,6 +15,10 @@
 //! @joestump-agent 12/30/2026 - Added with issue #8: the search error, for
 //!   a graph that holds no run under the trace asked for, or holds one
 //!   without the vector the search queries.
+//! @joestump 01/01/2027 - Added the upstream code for the run-outcome hook
+//!   (issue #26), for an endpoint that refused the export or was unreachable.
+//! @joestump 1/1/2027 - Added the bad-request code for a query parameter the
+//!   route cannot use (`GET /v1/runs?limit=`).
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -42,8 +46,12 @@ pub enum Code {
     BodyRefused,
     /// A body over the size limit.
     BodyTooLarge,
+    /// A request parameter was malformed or out of the accepted range.
+    BadRequest,
     /// No such route.
     NoRoute,
+    /// The run-outcome endpoint refused the export or could not be reached.
+    Upstream,
     /// A panic in a handler.
     Panic,
 }
@@ -62,7 +70,9 @@ impl Code {
             Code::UnsupportedMediaType => "the content type was not supported",
             Code::BodyRefused => "the request body was refused",
             Code::BodyTooLarge => "the request body was too large",
+            Code::BadRequest => "the request parameter was invalid",
             Code::NoRoute => "no such route",
+            Code::Upstream => "the run endpoint refused the export",
             Code::Panic => "internal error",
         }
     }
@@ -79,7 +89,9 @@ impl Code {
             Code::UnsupportedMediaType => 415,
             Code::BodyRefused => 400,
             Code::BodyTooLarge => 413,
+            Code::BadRequest => 400,
             Code::NoRoute => 404,
+            Code::Upstream => 502,
             Code::Panic => 500,
         }
     }
@@ -96,7 +108,9 @@ impl Code {
             Code::UnsupportedMediaType => 2,
             Code::BodyRefused => 2,
             Code::BodyTooLarge => 2,
+            Code::BadRequest => 2,
             Code::NoRoute => 5,
+            Code::Upstream => 1,
             Code::Panic => 1,
         }
     }
@@ -145,6 +159,9 @@ pub enum Error {
     /// The signal handlers could not be installed.
     #[error("could not install signal handlers: {0}")]
     Signals(std::io::Error),
+    /// A request parameter was malformed or out of the accepted range.
+    #[error("bad request: {0}")]
+    BadRequest(String),
     /// No such route.
     #[error("no such route")]
     NoRoute,
@@ -155,6 +172,9 @@ pub enum Error {
     /// run without the vector the search queries.
     #[error("search: {0}")]
     Search(String),
+    /// The run-outcome endpoint refused the export or could not be reached.
+    #[error("the run endpoint: {0}")]
+    Upstream(String),
 }
 
 impl Error {
@@ -173,9 +193,11 @@ impl Error {
             Error::Panic => Code::Panic,
             Error::NoDatabase => Code::Config,
             Error::Signals(_) => Code::Config,
+            Error::BadRequest(_) => Code::BadRequest,
             Error::NoRoute => Code::NoRoute,
             Error::Listen(_) => Code::Config,
             Error::Search(_) => Code::NoRoute,
+            Error::Upstream(_) => Code::Upstream,
         }
     }
 
@@ -222,7 +244,9 @@ impl Code {
             Code::UnsupportedMediaType => "unsupported_media_type",
             Code::BodyRefused => "body_refused",
             Code::BodyTooLarge => "body_too_large",
+            Code::BadRequest => "bad_request",
             Code::NoRoute => "not_found",
+            Code::Upstream => "upstream",
             Code::Panic => "internal",
         }
     }

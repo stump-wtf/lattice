@@ -664,6 +664,179 @@ fn help_text_is_stable() {
 
 #[cfg(unix)]
 #[test]
+fn the_hook_command_posts_a_run_that_shows_back() {
+    // The whole path an operator wires up: serve on an ephemeral port over a
+    // directory on disk, a Stop event piped into the built binary, then
+    // serve stopped and the run read back with `show`.
+    use std::io::{BufRead, Write};
+    use std::time::{Duration, Instant};
+
+    let dir = std::env::temp_dir().join(format!("lattice-hook-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let data_dir = dir.join("data");
+    let transcript = dir.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"user","timestamp":"2027-01-01T10:00:00Z","message":{"role":"user"}}"#,
+            "\n",
+            r#"{"type":"assistant","timestamp":"2027-01-01T10:00:05Z","message":{"model":"claude-opus-5-6","usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":5},"content":[]}}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+
+    let mut serve = lattice(&["serve", "--listen", "127.0.0.1:0", "--data-dir"])
+        .arg(&data_dir)
+        .env("RUST_LOG", "info")
+        .env(
+            "LATTICE_AUTH__WRITER_TOKENS",
+            r#"[{"name":"hook","value":"hook-token"}]"#,
+        )
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stderr = serve.stderr.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(stderr)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line.starts_with('{') && tx.send(line).is_err() {
+                return;
+            }
+        }
+    });
+    let first = rx
+        .recv_timeout(Duration::from_secs(90))
+        .expect("a serving line within 90 s");
+    let line: serde_json::Value = serde_json::from_str(&first)
+        .unwrap_or_else(|e| panic!("the log line was not JSON: {e}: {first:?}"));
+    let listen = line["fields"]["listen"]
+        .as_str()
+        .unwrap_or("127.0.0.1:4318")
+        .to_string();
+
+    let event = serde_json::json!({
+        "session_id": "cli-session",
+        "transcript_path": transcript.to_str().unwrap(),
+        "cwd": "/tmp",
+        "hook_event_name": "Stop",
+        "stop_hook_active": false,
+    });
+    // The receiver refuses a database write that takes over ten seconds, and
+    // a cold, loaded runner can be that slow on the first durable write. A
+    // refused write is retried; the run deduplicates spans on
+    // `(trace_id, span_id)`, so a retry only adds another terminal span.
+    let attempt = |args: &[&str], stdin: Option<&[u8]>| {
+        let mut command = lattice(args);
+        command
+            .env("LATTICE_HOOK__ENDPOINT", format!("http://{listen}"))
+            .env("LATTICE_HOOK__TOKEN", "hook-token")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if stdin.is_some() {
+            command.stdin(std::process::Stdio::piped());
+        }
+        let mut child = command.spawn().unwrap();
+        if let Some(bytes) = stdin {
+            child.stdin.take().unwrap().write_all(bytes).unwrap();
+        }
+        child.wait_with_output().unwrap()
+    };
+    let event_bytes = serde_json::to_string(&event).unwrap().into_bytes();
+    let mut out = attempt(&["hook"], Some(&event_bytes));
+    for _ in 0..5 {
+        if out.status.code() == Some(0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        out = attempt(&["hook"], Some(&event_bytes));
+    }
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .unwrap_or_else(|e| panic!("the summary was not JSON: {e}"));
+    // A clean end is the hook's honest unknown, not an inferred success.
+    assert_eq!(summary["outcome"], "unknown", "{summary}");
+    assert_eq!(summary["status"], 200, "{summary}");
+    let trace_id = summary["trace_id"].as_str().unwrap().to_string();
+
+    // The outcome external evidence gives the run posts through the same
+    // terminal span, so the run takes the success.
+    let mut outcome_out = attempt(&["outcome", "cli-session", "success"], None);
+    for _ in 0..5 {
+        if outcome_out.status.code() == Some(0) {
+            break;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+        outcome_out = attempt(&["outcome", "cli-session", "success"], None);
+    }
+    assert_eq!(
+        outcome_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&outcome_out.stderr)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&outcome_out.stdout)
+        .unwrap_or_else(|e| panic!("the summary was not JSON: {e}"));
+    assert_eq!(summary["outcome"], "success", "{summary}");
+    assert_eq!(summary["status"], 200, "{summary}");
+    assert_eq!(
+        summary["trace_id"].as_str(),
+        Some(trace_id.as_str()),
+        "{summary}"
+    );
+
+    // Stop serve so the data directory is free, then read the run back.
+    let sent = Command::new("kill")
+        .args(["-TERM", &serve.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success(), "kill failed");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let status = loop {
+        if let Some(status) = serve.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            serve.kill().unwrap();
+            break serve.wait().unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status.code(), Some(0), "{status}");
+
+    let shown = lattice(&["show", &trace_id, "--data-dir"])
+        .arg(&data_dir)
+        .output()
+        .unwrap();
+    assert_eq!(
+        shown.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let text = String::from_utf8_lossy(&shown.stdout)
+        .trim_end()
+        .to_string();
+    let cells: Vec<&str> = text.split('\t').collect();
+    assert_eq!(cells.first(), Some(&trace_id.as_str()), "{text}");
+    assert_eq!(cells.get(1), Some(&"cli-session"), "{text}");
+    assert_eq!(cells.get(2), Some(&"success"), "{text}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
 fn either_stop_signal_alone_ends_serve_cleanly() {
     use std::io::BufRead;
     use std::time::{Duration, Instant};
@@ -709,4 +882,86 @@ fn either_stop_signal_alone_ends_serve_cleanly() {
         let status = status.unwrap_or_else(|| panic!("{signal} alone did not stop serve"));
         assert_eq!(status.code(), Some(0), "{signal}: {status}");
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_hook_command_never_blocks_the_agent() {
+    // Exit code 2 from a `Stop` hook is an instruction to Claude Code: refuse
+    // the stop and show stderr to the agent. Telemetry that fails that way
+    // wedges the session on a message the agent cannot act on, so every
+    // failure this command can hit leaves non-blocking instead.
+    // @review-agent 01/01/2027 - Added while reviewing #28.
+    use std::io::Write;
+    let event = r#"{"session_id":"cli-session","hook_event_name":"Stop"}"#;
+    let mut unparseable = lattice(&["hook"])
+        .env("LATTICE_HOOK__ENDPOINT", "http://127.0.0.1:1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    unparseable
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"this is not the event json")
+        .unwrap();
+    let out = unparseable.wait_with_output().unwrap();
+    assert_ne!(
+        out.status.code(),
+        Some(2),
+        "an event this build cannot read must not block the stop: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.status.code(), Some(1));
+
+    // A well-formed event and an endpoint that refuses: non-zero, not a block.
+    let mut refused = lattice(&["hook"])
+        .env("LATTICE_HOOK__ENDPOINT", "http://127.0.0.1:1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    refused
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.as_bytes())
+        .unwrap();
+    let out = refused.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // A config file this build cannot parse also fails as 2 on every other
+    // command, which is what would block the stop.
+    let dir = std::env::temp_dir().join(format!("lattice-hook-exit-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.toml");
+    std::fs::write(&path, "[hook]\nno_such_setting = 1\n").unwrap();
+    let out = lattice(&["--config"])
+        .arg(&path)
+        .arg("hook")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a bad config must not block the stop: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        lattice(&["--config"])
+            .arg(&path)
+            .arg("check-config")
+            .output()
+            .unwrap()
+            .status
+            .code(),
+        Some(2),
+        "every other command keeps the table's code"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

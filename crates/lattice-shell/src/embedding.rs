@@ -58,11 +58,12 @@ pub fn install(
 /// embedded by the backend `embedder` names, as the `embedding` property
 /// the `run_embedding` index covers. `embedder` is one of the two names
 /// this module installs, never configuration text, so it goes into the
-/// statement as it is.
+/// statement as it is. The caller decides whether the run is worth a call —
+/// a vectorless run, or one whose text changed since it was embedded — so
+/// the statement itself always writes.
 pub fn embed_run_statement(embedder: &str) -> String {
     format!(
         "MATCH (r:Run {{trace_id: $trace}}) \
-         WHERE r.embedding IS NULL \
          SET r.embedding = ai.text.embed(r.search_text, '{embedder}')"
     )
 }
@@ -91,7 +92,7 @@ mod tests {
             )?
             .summary();
         let mut rows = session.run(
-            "MATCH (r:Run {trace_id: 't'}) RETURN size(r.embedding), r.embedding IS NOT NULL",
+            "MATCH (r:Run {trace_id: 't'}) RETURN vector_dimension_count(r.embedding), r.embedding IS NOT NULL",
             (),
         )?;
         let mut seen = 0;
@@ -106,12 +107,12 @@ mod tests {
         Ok(())
     }
 
-    /// The statement names the backend the install answered, and a run
-    /// already carrying a vector is left alone.
+    /// The statement names the backend the install answered, and always
+    /// writes: the caller's hash decides whether a run needs embedding.
     #[test]
     fn the_statement_names_the_installed_backend() {
         let statement = embed_run_statement(BUILTIN_EMBEDDER_NAME);
         assert!(statement.contains("ai.text.embed(r.search_text, 'builtin')"));
-        assert!(statement.contains("WHERE r.embedding IS NULL"));
+        assert!(!statement.contains("WHERE r.embedding IS NULL"));
     }
 }

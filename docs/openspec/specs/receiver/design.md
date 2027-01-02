@@ -29,3 +29,5 @@ ADR-0004 records why they are not built.
 Amended by ADR-0004 (issue #24): the reader API is now built — a reader token
 distinct from the writer tokens opens `GET /v1/runs/{trace}` and
 `GET /v1/runs/{trace}/similar`, and `lattice show|similar` take `--url`.
+`GET /v1/runs?limit=N` (PR #35) lists runs newest first under that same token,
+limited to 500 per request.

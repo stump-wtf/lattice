@@ -71,9 +71,10 @@ or read through the running server with `--url` instead.
 
 The receiver listens on `127.0.0.1:4318`. `POST /v1/traces` requires
 `Authorization: Bearer <token>` matching one of the configured writer tokens.
-The read routes, `GET /v1/runs/{trace}` and `GET /v1/runs/{trace}/similar`,
-require the separate `auth.reader_token` and refuse a writer token; a writer
-who needs to read runs back needs the reader credential too. `/healthz` stays
+The read routes, `GET /v1/runs`, `GET /v1/runs/{trace}` and
+`GET /v1/runs/{trace}/similar`, require the separate `auth.reader_token` and
+refuse a writer token; a writer who needs to read runs back needs the reader
+credential too. `/healthz` stays
 public for liveness probes. A missing or wrong token is refused with `401`
 before the body is read. With no writer token configured, `serve` refuses a
 non-loopback listen address at startup; `check-config` still accepts that
@@ -85,7 +86,8 @@ configuration. Every wait is bounded:
 | Request timeout | 30 s | answers 503, and does not cut a streaming body |
 | Body | 8 MiB | one request cannot grow the process without bound |
 | Database write | 10 s | Engram's session blocks; it runs on a blocking task |
-| Database read | 10 s | the same, for the two read routes |
+| Database read | 10 s | the same, for the three read routes |
+| Runs list limit | 500 | one query parameter cannot stream the graph back |
 | Similar limit | 100 | one query parameter cannot ask the graph to fuse everything |
 | Drain after SIGTERM | 8 s | Docker kills a container 10 s after asking |
 
@@ -100,6 +102,12 @@ taking `--url <URL>` and `--token <TOKEN>`, or the token from
 `LATTICE_AUTH__READER_TOKEN`. The TSV stays the same either way; over HTTP
 `show --json` answers with one object holding every attribute the run carries,
 where the data-directory path answers with an array of the three TSV columns.
+
+List runs without a trace id with `GET /v1/runs?limit=N`: newest first by
+`created_at`, `limit` defaulting to 50 and clamped to 1..=500, and `count`
+the number of runs the response holds. Each element is a
+`GET /v1/runs/{trace}` body, so the list and the single read cannot drift. An
+unparseable `limit` is a `400` with code `bad_request`.
 
 Point an OpenTelemetry SDK's OTLP/HTTP exporter at it. Both encodings are
 accepted at `POST /v1/traces`: `application/json` and `application/x-protobuf`.
@@ -160,6 +168,69 @@ A run is marked with three attributes, all configurable: the agent
 outcome (`lattice.eval.task_outcome`, one of `success`, `partial`,
 `failure`). A run with no outcome marker is `unknown`, and `unknown` never
 promotes.
+
+### The run-outcome hook
+
+The first producer of the outcome marker is `lattice hook`, wired to Claude
+Code's `Stop` and `SessionEnd` hooks. Each firing reads the event JSON from
+stdin, folds the session's transcript into facts, and posts one terminal
+`agent.run` span to `hook.endpoint`: the agent (`hook.agent`, default
+`claude-code`), the run — the session, so `Stop` and `SessionEnd` land in one
+run — and the outcome read off the transcript.
+
+A normal end records `unknown` plus the fact `ended_cleanly`, because a
+session that simply stopped is not evidence that the task succeeded
+(ADR-0002). An API error entry that ends the session records `failure`.
+`success` comes only from external evidence — a Switchboard `complete`, a
+merged PR, CI green on the head — which posts a marker span into the same
+run:
+
+```sh
+lattice outcome <run-id> success   # or partial, or failure
+```
+
+`<run-id>` is the session the hook named the run by. The transcript's
+timestamps, model and token usage become the span's start and end,
+`gen_ai.request.model` and its token counts, so a run the hook posts carries
+real measures, not only a marker. The hook's firings share one `agent.run`
+span: every firing re-posts it, and the receiver refreshes its counts, clean
+fact and end to the latest transcript view, so repeated firings never double
+the run's tokens. `lattice outcome` posts its own marker span into the same
+run, carrying no measures.
+
+Claude Code's own exporter sends spans under its own trace ids, each carrying
+`session.id`. At ingest, spans whose `session.id` matches a run's run id are
+attached to that run, so the runtime's spans and the hook's marker share one
+run, and the measures fold from all of them. Writers that send no session id
+— switchman and crush today — ingest unchanged.
+
+```json
+{
+  "hooks": {
+    "Stop": [{ "hooks": [{ "type": "command", "command": "lattice hook" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "lattice hook" }] }]
+  }
+}
+```
+
+The hook posts with the writer token from `hook.token`, so the receiver must
+accept it. It prints one JSON line — the trace, the span, the outcome and the
+receiver's answer — and exits non-zero when the endpoint refuses.
+
+@review-agent 01/01/2027 - Added while reviewing #28. Claude Code takes exit
+code 2 from a `Stop` hook as orders to block the stop and show stderr to the
+agent, which would wedge a session on a telemetry failure. So `lattice hook`
+never leaves 2: a failure the exit table maps to 2 (a config file this build
+cannot read, an event shape it cannot parse) leaves as 1 instead. Every other
+command keeps the table's codes. The post is bounded by
+`hook.timeout_seconds`, because the agent waits on the hook.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `hook.endpoint` | `http://127.0.0.1:4318` | OTLP endpoint to post to, without the path |
+| `hook.token` | unset | Bearer token the endpoint's writer accepts; never printed |
+| `hook.agent` | `claude-code` | Agent name stamped on every run the hook posts |
+| `hook.timeout_seconds` | `10` | Bound on one post; zero is refused |
 
 ### Message content policy
 
@@ -222,64 +293,47 @@ Layered, each layer overriding the one before:
    `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
    `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
    `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
-   `LATTICE_OTEL__MESSAGE_CONTENT`.
+   `LATTICE_OTEL__MESSAGE_CONTENT`,
+   `LATTICE_HOOK__ENDPOINT`, `LATTICE_HOOK__TOKEN`, `LATTICE_HOOK__AGENT`,
+   `LATTICE_HOOK__TIMEOUT_SECONDS`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
 resolved configuration with `lattice check-config`; it prints the
-embedding key, every writer token value and the reader token value as
-`"***"`, never as itself.
+embedding key, every writer token value, the reader token value and the hook
+token as `"***"`, never as itself.
 `LATTICE_AUTH__WRITER_TOKENS` is a JSON array of `{"name":...,"value":...}`
 objects and overrides the file's `auth.writer_tokens` list.
 
 ### Embeddings
 
 @joestump 12/28/2026 - Added with issue #6.
+@joestump 01/01/2027 - Issue #31: the endpoint, its breaker and its startup
+  probe are gone. Engram 0.3.2 embeds in-process, through `ai.text.embed`.
 
-Vectors come from any OpenAI-shaped `/embeddings` route. LiteLLM is the
-one to point at, because it already fronts the model providers.
+Vectors come from Engram itself, in-process: the engine's
+`ai.text.embed` writes the vector while the statement runs, so no endpoint
+is called, none can be down, and every run is embedded by default.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `embedding.endpoint` | unset | Base URL, e.g. `http://litellm:4000/v1`. Unset means off |
-| `embedding.model` | unset | Model name the endpoint serves; unset means off |
-| `embedding.api_key` | unset | Sent as `Authorization: Bearer <key>`; sent only when set |
-| `embedding.timeout_seconds` | `10` | Bound on one request |
+| `embedding.model` | unset | Directory of a built-in Engram model (the granite models `engram-server embed-model show` lists). Unset means the in-process hash embedder |
 
-With no endpoint or no model nothing embeds and startup is unchanged
-(an endpoint without a model logs a warning). With both set, ingest
-embeds every run of each export (#7): the run's `search_text`, which
-is its harness, model, span names and error type joined, never its message
-content, becomes a vector on the `Run` node, and `similar` searches it
-(#20, #21). A run whose embedding fails is kept without a vector and is
-not retried until the same trace is exported again. The provider itself is
-built so that a model that is down cannot hang its caller: when the
-endpoint fails three times in a row the breaker opens for 30 seconds and
-calls fail fast without reaching it.
+Unset `model` uses the hash embedder Engram ships: deterministic, 384
+dimensions, no network and no download — the same shape as the granite
+models, so a directory swapped in later keeps the index usable. With a
+directory set, `ai.text.embed` runs on that model instead.
 
-Deployed on StumpCloud's apps01 (`stumpcloud/ansible`
-`playbooks/services/lattice.yaml`), the embedding route is the fleet's
-LiteLLM gateway and the model the local bge-m3:
-
-```
-LATTICE_EMBEDDING__ENDPOINT=https://litellm.stump.rocks/v1
-LATTICE_EMBEDDING__MODEL=bge-m3
-LATTICE_EMBEDDING__API_KEY=<from OpenBao>
-LATTICE_EMBEDDING__TIMEOUT_SECONDS=30
-```
-
-The endpoint carries `/v1` because the binary posts to
-`{endpoint}/embeddings` and LiteLLM serves `/v1/embeddings`.
-
-@joestump-agent 01/01/2027 - Corrected: the paragraph said nothing called
-  the provider, which stopped being true in #7. Added the apps01 values.
-@review-agent 01/01/2027 - Said both endpoint and model must be set; an
-  endpoint without a model logs a warning and stays off.
+Ingest embeds every run of each export (#7): the run's `search_text`,
+which is its harness, model, span names and error type joined, never its
+message content, becomes a vector on the `Run` node, and `similar`
+searches it (#20, #21). A repeat export of an unchanged run costs no
+embedding: the hash of the text guards that (#25), and the startup sweep
+and `lattice embed` retry runs left without a vector.
 
 ```toml
 [embedding]
-endpoint = "http://litellm:4000/v1"
-model = "text-embedding-3-small"
+model = "/opt/lattice/granite-embedding-small-english-r2"
 ```
 
 ## Verification

@@ -17,6 +17,12 @@
 //!   policy controls message attributes and defaults to keep.
 //! @joestump 12/29/2026 - Added named writer tokens for the trace receiver.
 //!   The values are secrets: Debug, TOML output and errors show a placeholder.
+//! @joestump 01/01/2027 - Added the `hook` section (issue #26): the endpoint,
+//!   writer token and agent name the run-outcome hook posts with. The token
+//!   is a secret: Debug and TOML output show a placeholder.
+//! @review-agent 01/01/2027 - Review of #28: added `hook.timeout_seconds`,
+//!   bounded like `embedding.timeout_seconds`, because the hook posted with no
+//!   bound at all while an agent session waited on it.
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -35,7 +41,9 @@ pub struct Config {
     pub db: Db,
     /// Judge and experiment settings.
     pub eval: Eval,
-    /// The embedding provider behind LiteLLM.
+    /// The run-outcome hook: where it posts and under what agent name.
+    pub hook: Hook,
+    /// The embedding provider, in-process since issue #31.
     pub embedding: Embedding,
     /// OTLP ingestion settings.
     pub otel: Otel,
@@ -129,6 +137,49 @@ impl std::str::FromStr for MessageContent {
     }
 }
 
+/// The run-outcome hook. Claude Code's `Stop` and `SessionEnd` hooks run
+/// `lattice hook`, which posts one terminal `agent.run` span per firing to
+/// the receiver, so every run it posts lands with an outcome instead of
+/// `unknown`.
+// Governing: ADR-0001, REQ-001
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Hook {
+    /// The OTLP endpoint the hook posts to, without the path.
+    pub endpoint: String,
+    /// The bearer token the endpoint's writer accepts. Never printed.
+    #[serde(serialize_with = "redact")]
+    pub token: Option<String>,
+    /// The agent name stamped on every run the hook posts.
+    pub agent: String,
+    /// Bound on one post, in seconds. A Stop hook runs while the agent waits,
+    /// so an endpoint that accepts the connection and never answers would
+    /// otherwise hold the session open indefinitely.
+    pub timeout_seconds: u64,
+}
+
+impl std::fmt::Debug for Hook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hook")
+            .field("endpoint", &self.endpoint)
+            .field("token", &self.token.as_ref().map(|_| "***"))
+            .field("agent", &self.agent)
+            .field("timeout_seconds", &self.timeout_seconds)
+            .finish()
+    }
+}
+
+impl Default for Hook {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:4318".to_string(),
+            token: None,
+            agent: "claude-code".to_string(),
+            timeout_seconds: 10,
+        }
+    }
+}
+
 /// The embedding provider: Engram 0.3.2's `ai.text.embed`, in-process.
 /// Unset `model` means the hash embedder, which answers in-process with no
 /// network and no download, so every run is embedded by default.
@@ -174,6 +225,7 @@ impl Default for Config {
             listen: "127.0.0.1:4318".to_string(),
             db: Db::default(),
             eval: Eval::default(),
+            hook: Hook::default(),
             embedding: Embedding::default(),
             otel: Otel::default(),
             auth: Auth::default(),
@@ -231,6 +283,18 @@ impl Config {
         }
         if let Some(value) = pick(&env, "EVAL__AGENT_ATTRIBUTE")? {
             config.eval.agent_attribute = value;
+        }
+        if let Some(value) = pick(&env, "HOOK__ENDPOINT")? {
+            config.hook.endpoint = value;
+        }
+        if let Some(value) = pick(&env, "HOOK__TOKEN")? {
+            config.hook.token = Some(value);
+        }
+        if let Some(value) = pick(&env, "HOOK__AGENT")? {
+            config.hook.agent = value;
+        }
+        if let Some(value) = pick(&env, "HOOK__TIMEOUT_SECONDS")? {
+            config.hook.timeout_seconds = value;
         }
         if let Some(value) = pick::<String>(&env, "EMBEDDING__MODEL")? {
             config.embedding.model = Some(PathBuf::from(value));
@@ -322,12 +386,20 @@ impl Config {
                 message: parse_message(&text, &source),
             },
         })?;
-        config.embedding.model = config
-            .embedding
-            .model
-            .filter(|path| !path.as_os_str().is_empty());
+        config.embedding.model = non_empty_path(config.embedding.model.clone());
+        config.hook.token = non_empty(config.hook.token);
         Ok(config)
     }
+}
+
+/// Reads an optional path from the file, treating one that is blank as unset.
+fn non_empty_path(value: Option<PathBuf>) -> Option<PathBuf> {
+    value.filter(|path| !path.to_string_lossy().trim().is_empty())
+}
+
+/// Reads an optional string from the file, treating one that is blank as unset.
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.trim().is_empty())
 }
 
 /// Describes a parse failure without the source line it points at, which may
@@ -652,14 +724,14 @@ mod tests {
             // A key pasted under the wrong setting.
             (
                 "wrong.toml",
-                "[embedding]\ntimeout_seconds = \"sk-test-secret\"\n",
+                "[hook]\ntimeout_seconds = \"sk-test-secret\"\n",
             ),
             // A key of digits written without its quotes.
-            ("digits.toml", "[embedding]\napi_key = 73190428865\n"),
+            ("digits.toml", "[embedding]\nmodel = 73190428865\n"),
             // A value that holds the words the message is split on.
             (
                 "words.toml",
-                "[embedding]\ntimeout_seconds = \"sk-a, expected sk-test-secret\"\n",
+                "[hook]\ntimeout_seconds = \"sk-a, expected sk-test-secret\"\n",
             ),
         ] {
             let path = dir.join(name);
@@ -708,6 +780,52 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(config.eval.outcome_attribute, "x.y");
         assert_eq!(config.listen, "127.0.0.1:4318");
+    }
+
+    #[test]
+    fn the_hook_section_defaults_and_takes_its_variables() {
+        let config = Config::resolve(None, no_env).unwrap();
+        assert_eq!(config.hook, Hook::default());
+        assert_eq!(config.hook.endpoint, "http://127.0.0.1:4318");
+        assert_eq!(config.hook.agent, "claude-code");
+        assert_eq!(config.hook.token, None);
+        assert_eq!(config.hook.timeout_seconds, 10);
+
+        let env = |name: &str| match name {
+            "LATTICE_HOOK__ENDPOINT" => Some("https://lattice.example".to_string()),
+            "LATTICE_HOOK__TOKEN" => Some("hook-secret".to_string()),
+            "LATTICE_HOOK__AGENT" => Some("crush".to_string()),
+            "LATTICE_HOOK__TIMEOUT_SECONDS" => Some("3".to_string()),
+            _ => None,
+        };
+        let config = Config::resolve(None, env).unwrap();
+        assert_eq!(config.hook.endpoint, "https://lattice.example");
+        assert_eq!(config.hook.token.as_deref(), Some("hook-secret"));
+        assert_eq!(config.hook.agent, "crush");
+        assert_eq!(config.hook.timeout_seconds, 3);
+    }
+
+    #[test]
+    fn the_hook_token_is_never_printed() {
+        let config = Hook {
+            token: Some("hook-secret".to_string()),
+            ..Hook::default()
+        };
+        assert!(!format!("{config:?}").contains("hook-secret"));
+        assert!(!toml::to_string(&config).unwrap().contains("hook-secret"));
+
+        let dir = std::env::temp_dir().join(format!("lattice-cfg-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hook.toml");
+        std::fs::write(
+            &path,
+            "[hook]\nendpoint = \"\"\ntoken = \" \"\nagent = \"\"\n",
+        )
+        .unwrap();
+        let config = Config::resolve(Some(&path), no_env).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(config.hook.endpoint, "");
+        assert_eq!(config.hook.token, None, "a blank token is unset");
     }
 
     #[test]

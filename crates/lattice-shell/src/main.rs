@@ -18,15 +18,31 @@
 //!   runs the graph's hybrid search over the run's own vector and text and
 //!   prints the nearest runs, so a trajectory can be found by what it looks
 //!   like, not only by its identifier.
+//! @joestump 01/01/2027 - Added with issue #26: `hook`, the first producer
+//!   of the run outcome marker, reading a Claude Code Stop or SessionEnd
+//!   event from stdin and posting one terminal `agent.run` span.
+//! @joestump 01/01/2027 - Review of #28: `outcome <run-id> <result>` posts
+//!   the outcome external evidence gives a run — a Switchboard complete, a
+//!   merged PR, CI green — through the same terminal span.
+//!
+//! @review-agent 01/01/2027 - Review of #28: `hook` leaves through
+//!   `fail_hook`, because Claude Code takes exit code 2 from a Stop hook as
+//!   orders to block the stop and show the message to the agent.
 //!
 //! @joestump 1/1/2027 - Added with issue #24: `show` and `similar` take
 //!   `--url`, so they read a run back over HTTP from a running server instead
 //!   of opening the data directory, which serve holds while it runs.
-use std::io::{self, Write};
+//!
+//! @joestump 01/01/2027 - Added with issue #25: `serve` sweeps every run the
+//!   graph holds without a vector once at startup — the retry for a run whose
+//!   embedding failed — and `lattice embed` runs that sweep on demand, with
+//!   `--all` re-embedding every run.
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
+use lattice_decision_core::outcome::TaskResult;
 use lattice_shell::config::Config;
 use lattice_shell::error::{ConfigError, Error};
 use lattice_shell::http::{self, App};
@@ -99,6 +115,45 @@ enum Command {
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
+    /// Embed runs that carry no vector, or every run with --all
+    Embed {
+        /// Engram data directory [env: LATTICE_DB__PATH]
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// Re-embed every run, not only those without a vector
+        #[arg(long)]
+        all: bool,
+    },
+    /// Post one run-outcome marker for a Claude Code Stop or SessionEnd hook
+    /// event read from stdin
+    Hook,
+    /// Post the task outcome external evidence gives a run
+    Outcome {
+        /// The run's identifier: the session the hook named it by
+        run_id: String,
+        /// The outcome the evidence supports
+        #[arg(value_enum)]
+        result: ResultArg,
+    },
+}
+
+/// The three outcomes external evidence can give a run. `unknown` is the
+/// hook's own honest default and has nothing to post.
+#[derive(clap::ValueEnum, Clone, Copy)]
+enum ResultArg {
+    Success,
+    Partial,
+    Failure,
+}
+
+impl From<ResultArg> for TaskResult {
+    fn from(value: ResultArg) -> Self {
+        match value {
+            ResultArg::Success => TaskResult::Success,
+            ResultArg::Partial => TaskResult::Partial,
+            ResultArg::Failure => TaskResult::Failure,
+        }
+    }
 }
 
 #[tokio::main]
@@ -115,7 +170,13 @@ async fn main() -> ExitCode {
     let env = |name: &str| std::env::var(name).ok();
     let mut config = match Config::resolve(cli.config.as_ref(), env) {
         Ok(config) => config,
-        Err(error) => return fail(error),
+        // A broken config file is exit 2, which a `Stop` hook must not use.
+        Err(error) => {
+            return match &cli.command {
+                Command::Hook => fail_hook(error),
+                _ => fail(error),
+            };
+        }
     };
     match cli.command {
         Command::CheckConfig { quiet } => match toml::to_string_pretty(&config) {
@@ -207,6 +268,15 @@ async fn main() -> ExitCode {
                 Err(error) => pipe(error),
             }
         }
+        Command::Embed { data_dir, all } => {
+            if let Some(data_dir) = data_dir {
+                config.db.path = Some(data_dir);
+            }
+            match embed(config, all).await {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(error),
+            }
+        }
         Command::Serve { listen, data_dir } => {
             if let Some(listen) = listen {
                 config.listen = listen;
@@ -216,6 +286,44 @@ async fn main() -> ExitCode {
             }
             match run(config).await {
                 Ok(()) => ExitCode::SUCCESS,
+                Err(error) => fail(error),
+            }
+        }
+        Command::Hook => {
+            let mut input = Vec::new();
+            if let Err(error) = io::stdin().read_to_end(&mut input) {
+                return fail(Error::Upstream(format!("stdin: {error}")));
+            }
+            match lattice_shell::hook::run(&input, &config).await {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(text) => {
+                        if let Err(error) = emit(&format!("{text}\n")) {
+                            return pipe(error);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("lattice: could not render the summary: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
+                Err(error) => fail_hook(error),
+            }
+        }
+        Command::Outcome { run_id, result } => {
+            match lattice_shell::hook::post_outcome(&run_id, result.into(), &config).await {
+                Ok(summary) => match serde_json::to_string(&summary) {
+                    Ok(text) => {
+                        if let Err(error) = emit(&format!("{text}\n")) {
+                            return pipe(error);
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("lattice: could not render the summary: {error}");
+                        ExitCode::FAILURE
+                    }
+                },
                 Err(error) => fail(error),
             }
         }
@@ -246,10 +354,47 @@ async fn run(config: Config) -> Result<(), Error> {
     let signal = shutdown_signal().map_err(Error::Signals)?;
     tracing::info!(listen = %addr, "serving");
     let app = App::new(config, store);
+    // The retry for runs whose embedding failed: the sweep runs beside
+    // serving, so a slow model does not hold the listener up. Only runs
+    // without a vector are retried, and an unchanged run is skipped by the
+    // hash, so the sweep is cheap when it has nothing to do.
+    {
+        let store = app.store.clone();
+        let stop = app.stop.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                sweep = http::sweep(&store, false) => match sweep {
+                    Ok(sweep) => tracing::info!(
+                        embedded = sweep.embedded,
+                        skipped = sweep.skipped,
+                        failed = sweep.failed,
+                        vectorless = sweep.vectorless,
+                        "startup embedding sweep"
+                    ),
+                    Err(error) => tracing::warn!(error = %error, "startup embedding sweep failed"),
+                },
+                _ = stop.cancelled() => {}
+            }
+        });
+    }
     let result = http::serve(listener, app.clone(), Box::pin(signal)).await;
     let close = app.store.close().map_err(Error::Database);
     result.map_err(|_| Error::Listen("accept".to_string()))?;
     close?;
+    Ok(())
+}
+
+/// Embeds the runs the graph holds without a vector — or every run, with
+/// `all` — and prints what the sweep did. The sweep is the retry path for a
+/// run whose embedding failed: the run was kept, only its vector is missing.
+async fn embed(config: Config, all: bool) -> Result<(), Error> {
+    let store = Store::open_with(config.db.path.as_deref(), config.embedding.model.as_deref())?;
+    let sweep = http::sweep(&store, all).await?;
+    store.close().map_err(Error::Database)?;
+    println!(
+        "embedded {} skipped {} failed {} vectorless {}",
+        sweep.embedded, sweep.skipped, sweep.failed, sweep.vectorless
+    );
     Ok(())
 }
 
@@ -493,13 +638,33 @@ fn pipe(error: io::Error) -> ExitCode {
 }
 
 fn fail(error: Error) -> ExitCode {
-    // The client message is `error`; the cause is why, and only stderr sees it.
+    report(&error);
+    u8::try_from(error.exit()).map_or(ExitCode::FAILURE, ExitCode::from)
+}
+
+/// Writes the same message as `fail`, then exits the way a hook may.
+///
+/// Claude Code reads exit code 2 from a `Stop` hook as a blocking error: the
+/// stderr goes to the agent and the stop is refused, so the agent works,
+/// stops, and is blocked again on the same message. Telemetry must not wedge
+/// a session, so a failure the table maps to 2 — a bad config file, an event
+/// this build cannot parse — leaves as 1: still non-zero for whoever wired
+/// the hook up, never a block.
+fn fail_hook(error: Error) -> ExitCode {
+    report(&error);
+    match error.exit() {
+        2 => ExitCode::FAILURE,
+        code => u8::try_from(code).map_or(ExitCode::FAILURE, ExitCode::from),
+    }
+}
+
+/// The client message is `error`; the cause is why, and only stderr sees it.
+fn report(error: &Error) {
     eprint!("lattice: {error}");
-    let mut source = std::error::Error::source(&error);
+    let mut source = std::error::Error::source(error);
     while let Some(cause) = source {
         eprint!(": {cause}");
         source = cause.source();
     }
     eprintln!();
-    u8::try_from(error.exit()).map_or(ExitCode::FAILURE, ExitCode::from)
 }
