@@ -31,3 +31,12 @@ distinct from the writer tokens opens `GET /v1/runs/{trace}` and
 `GET /v1/runs/{trace}/similar`, and `lattice show|similar` take `--url`.
 `GET /v1/runs?limit=N` (PR #35) lists runs newest first under that same token,
 limited to 500 per request.
+
+Amended by ADR-0007 and ADR-0009 (issue #39): per-writer permissions are now
+built. A writer token lists `scopes` and, for anything but `traces:write`,
+one `namespace`. The middleware resolves a matching token to a
+`Caller { name, scopes, namespace }` extension; the scope a route needs lives
+in `auth::route_scope`, and a handler that decides per call uses
+`Caller::require`. A matching token without the scope is refused `403` before
+the body is read, and a missing or wrong one stays `401`. An entry with no
+`scopes` keeps `traces:write`, so tokens configured earlier work unchanged.

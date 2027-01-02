@@ -143,7 +143,8 @@ LATTICE_AUTH__WRITER_TOKENS='[{"name":"crush","value":"replace-with-a-secret"}]'
 Zero, one, or many tokens are valid configuration. Each token needs a
 non-empty name and value, and names and values must be unique; a duplicate is
 refused at startup without echoing the value. The name is attribution, not a
-role: any valid token may write traces. Accepted exports log the writer name
+role: what a token may do is its `scopes` (below), and a token with no
+`scopes` may write traces. Accepted exports log the writer name
 and store it as `Run.writer_name`. Token values are never logged or printed.
 
 A token may also carry `scopes` and a `namespace` (ADR-0007, ADR-0009). An

@@ -9,8 +9,11 @@ The system SHALL require `Authorization: Bearer <token>` on every route except
 configured token SHALL have a non-empty name and value, and names and values
 SHALL be unique; a duplicate SHALL be refused at configuration load without
 echoing the value. A missing or wrong token SHALL receive `401` with the JSON
-error envelope before the body is read, and nothing SHALL be stored. Token
-comparison SHALL use fixed-size SHA-256 digests compared in constant time.
+error envelope before the body is read, and nothing SHALL be stored. A token
+that matches but lacks the route's scope (REQ-004) SHALL receive `403` with
+code `forbidden` and `WWW-Authenticate: Bearer error="insufficient_scope"`,
+also before the body is read, and nothing SHALL be stored. Token comparison
+SHALL use fixed-size SHA-256 digests compared in constant time.
 
 #### Scenario: a missing token
 
@@ -26,7 +29,14 @@ comparison SHALL use fixed-size SHA-256 digests compared in constant time.
 #### Scenario: a valid token
 
 - **WHEN** a request to `POST /v1/traces` presents a configured writer token
+  carrying `traces:write`
 - **THEN** the export is accepted and projected
+
+#### Scenario: a valid token without the scope
+
+- **WHEN** a request to `POST /v1/traces` presents a configured writer token
+  whose scopes omit `traces:write`
+- **THEN** the response is `403` with code `forbidden` and no run is stored
 
 ### REQ-002: An unauthenticated receiver is loopback-only
 
@@ -60,3 +70,40 @@ SHALL NOT appear in logs, configuration output, or error messages.
 
 - **WHEN** `check-config` prints configured writer tokens
 - **THEN** every token value is a placeholder and no raw token value appears
+
+### REQ-004: Writer tokens carry scopes and one namespace
+
+An `auth.writer_tokens` entry MAY list `scopes` and a `namespace`. An entry
+with no `scopes` SHALL mean `["traces:write"]`, so a token configured before
+scopes existed keeps working. The scopes SHALL be `traces:write`,
+`memories:read`, `memories:write`, `files:write`, `skills:read` and
+`memories:admin`; every scope but `traces:write` SHALL require the entry's
+`namespace`. Configuration load SHALL refuse an unknown scope, an empty
+`scopes` list, a blank `namespace`, and a scope that needs a namespace on an
+entry without one, naming the token and never its value or the unknown
+scope's text. Whenever a token names a namespace, `check-config` SHALL note
+on stderr that the embedded graph enforces namespace isolation in Lattice
+alone; under `--quiet` it SHALL print nothing.
+
+#### Scenario: a token with no scopes
+
+- **WHEN** an entry has a name and a value and no `scopes`
+- **THEN** `check-config` succeeds and the token may write traces
+
+#### Scenario: a scope that needs a namespace
+
+- **WHEN** an entry lists `memories:write` and no `namespace`
+- **THEN** configuration load fails with a message that names the token and
+  not its value
+
+#### Scenario: an unknown scope
+
+- **WHEN** an entry lists a scope that is not one of the six
+- **THEN** configuration load fails with a message that names the token and
+  neither its value nor the unknown text
+
+#### Scenario: embedded mode
+
+- **WHEN** `check-config` resolves a token that names a `namespace`, without
+  `--quiet`
+- **THEN** stderr notes that namespace isolation is enforced by Lattice alone
