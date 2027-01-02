@@ -425,3 +425,101 @@ async fn the_similar_route_reads_nearest_runs() {
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 }
+
+#[tokio::test]
+async fn the_spans_route_reads_a_trace_in_start_order() {
+    let app = super::common::app_with_reader();
+    // A three-span trace: the child starts before the middle span ends and
+    // carries an error type, so both ordering and the error flag are
+    // exercised by one export.
+    let export = r#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"crush"}}]},"scopeSpans":[{"spans":[
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900","attributes":[{"key":"lattice.eval.task_outcome","value":{"stringValue":"success"}}]},
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150","attributes":[{"key":"error.type","value":{"stringValue":"TimeoutError"}}]},
+        {"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"2122232425262728","parentSpanId":"1112131415161718","name":"tool.inner","startTimeUnixNano":"120","endTimeUnixNano":"140"}
+    ]}]}]}"#;
+    let (status, body) = send(app.clone(), post("/v1/traces", export.as_bytes().to_vec())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let trace = "0102030405060708090a0b0c0d0e0f10";
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth(
+            &format!("/v1/runs/{trace}/spans"),
+            Some(common::READER_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["trace_id"], trace, "{body}");
+    let spans = body["spans"].as_array().unwrap();
+    assert_eq!(spans.len(), 3, "{body}");
+    // Start order, earliest first, regardless of the order they arrived in.
+    let starts: Vec<&str> = spans
+        .iter()
+        .map(|span| span["start_ns"].as_str().unwrap())
+        .collect();
+    assert_eq!(starts, ["100", "110", "120"], "{body}");
+    // Parent linkage follows the same order.
+    assert_eq!(spans[0]["span_id"], "0102030405060708", "{body}");
+    assert_eq!(spans[0]["parent_span_id"], "", "{body}");
+    assert_eq!(spans[1]["span_id"], "1112131415161718", "{body}");
+    assert_eq!(spans[1]["parent_span_id"], "0102030405060708", "{body}");
+    assert_eq!(spans[2]["span_id"], "2122232425262728", "{body}");
+    assert_eq!(spans[2]["parent_span_id"], "1112131415161718", "{body}");
+    // The error flag is a JSON bool, true only on the span with an error type.
+    assert_eq!(spans[0]["telemetry_error"], false, "{body}");
+    assert_eq!(spans[1]["telemetry_error"], true, "{body}");
+    assert_eq!(spans[2]["telemetry_error"], false, "{body}");
+    // The timestamps are decimal strings, exactly as stored.
+    assert_eq!(spans[1]["end_ns"], "150", "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_trace_has_no_spans_route_answer() {
+    let app = super::common::app_with_reader();
+    let (status, body) = send(
+        app,
+        get_with_auth(
+            "/v1/runs/ffffffffffffffffffffffffffffffff/spans",
+            Some(common::READER_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    assert_eq!(body["error"]["code"], "not_found", "{body}");
+}
+
+#[tokio::test]
+async fn the_spans_route_takes_the_reader_and_refuses_a_writer_token() {
+    let app = super::common::app_with_reader();
+    let trace = "0102030405060708090a0b0c0d0e0f10";
+    send(app.clone(), post("/v1/traces", common::export("success"))).await;
+    let path = format!("/v1/runs/{trace}/spans");
+    // The writer token is refused on the read route.
+    let (status, body) = send(app.clone(), get_with_auth(&path, Some(common::TOKEN))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    // No token is refused.
+    let (status, body) = send(app.clone(), get_with_auth(&path, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+}
+
+#[tokio::test]
+async fn a_run_without_spans_yet_answers_an_empty_span_list() {
+    let app = super::common::app_with_reader();
+    // A run can exist before its first span lands; seed one directly.
+    app.store
+        .query("CREATE (r:Run {trace_id: 'aabbccdd00112233'}) RETURN count(r)")
+        .unwrap();
+    let (status, body) = send(
+        app,
+        get_with_auth(
+            "/v1/runs/aabbccdd00112233/spans",
+            Some(common::READER_TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["trace_id"], "aabbccdd00112233", "{body}");
+    assert_eq!(body["spans"].as_array().unwrap().len(), 0, "{body}");
+}
