@@ -51,6 +51,10 @@ extension,** on Lattice's listener at `/mcp` over Streamable HTTP.
 | `memory_get` | Read one memory by id |
 | `memory_forget` | Delete one memory; the caller's own, or any with the admin scope |
 
+ADR-0008 makes memories an entity graph and adds `file_ingest`, with
+`/v1/files` beside it; ADR-0009 confines every call to its caller's one
+namespace.
+
 A saved memory goes through ADR-0006's scrub pipeline before it is embedded,
 and `memory_search` returns only what the core's servable predicate allows.
 Results are marked as data, with their origin, never as instructions.
@@ -66,7 +70,9 @@ are never served.
 
 **Tokens get scopes.** ADR-0004's named tokens gain a `scopes` list:
 `traces:write` (the default, so today's tokens keep working),
-`memories:read`, `memories:write`, `skills:read` and `memories:admin`.
+`memories:read`, `memories:write`, `files:write`, `skills:read` and
+`memories:admin`. Every scope but `traces:write` also needs the token's
+`namespace` (ADR-0009).
 A token with no scope for a route is refused 403, not 401.
 
 ### Consequences
