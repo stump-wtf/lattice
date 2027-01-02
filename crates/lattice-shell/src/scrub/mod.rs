@@ -21,6 +21,10 @@
 //!   `unavailable` on every call, and a name with a control character, which
 //!   could break the `#` line `check-config` writes above the TOML. A
 //!   scrubber's name is stamped trimmed.
+//! @review-agent 01/02/2027 - Second review of #52: a hosted scrubber after
+//!   one that did not answer was still called, with text the silent
+//!   scrubber never cleaned, so an outage sent raw content off the fleet. It
+//!   is now skipped and counts as unavailable.
 pub mod http;
 pub mod kingfisher;
 pub mod presidio;
@@ -41,6 +45,10 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// How long a scrubber behind a network call may take before it counts as
 /// unavailable.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Why a hosted scrubber was not called: a scrubber before it did not
+/// answer, so the text it would be sent was not cleaned.
+pub const NOT_CLEANED: &str = "not called: a scrubber before it did not answer";
 
 /// Where scrubbed content is going.
 // Governing: ADR-0010 (`applies_to` picks the destinations a scrubber guards)
@@ -324,7 +332,9 @@ impl Pipeline {
     /// Runs every scrubber that guards the context's destination, in order,
     /// and redacts the text once with the union of their findings. Before a
     /// hosted scrubber, the findings so far are applied, so it reads only
-    /// redacted text.
+    /// redacted text. A hosted scrubber after one that did not answer, even
+    /// an optional one, is not called and counts as unavailable: the text
+    /// was never cleaned by every scrubber before it.
     // Governing: ADR-0010 (scrubbers run in order; a hosted scrubber only
     // ever sees text every local scrubber before it already redacted)
     pub async fn run(&self, text: &str, context: &Context) -> Scrubbed {
@@ -332,11 +342,27 @@ impl Pipeline {
         let mut pending: Vec<Finding> = Vec::new();
         let mut findings = Vec::new();
         let mut verdicts = Vec::new();
+        // Whether every scrubber so far answered. One that did not has not
+        // cleaned the text, so no hosted scrubber after it may read it.
+        let mut cleaned = true;
         for stage in self
             .stages
             .iter()
             .filter(|stage| stage.applies_to.contains(&context.destination))
         {
+            if stage.egress == Egress::Hosted && !cleaned {
+                tracing::warn!(
+                    scrubber = %stage.name,
+                    required = stage.required,
+                    "hosted scrubber skipped: a scrubber before it did not answer"
+                );
+                verdicts.push(Verdict {
+                    scrubber: stage.name.clone(),
+                    required: stage.required,
+                    unavailable: Some(NOT_CLEANED.to_string()),
+                });
+                continue;
+            }
             if stage.egress == Egress::Hosted && !pending.is_empty() {
                 current = redact(&current, &pending);
                 findings.append(&mut pending);
@@ -355,6 +381,7 @@ impl Pipeline {
                         required = stage.required,
                         "scrubber unavailable"
                     );
+                    cleaned = false;
                     Some(reason)
                 }
             };

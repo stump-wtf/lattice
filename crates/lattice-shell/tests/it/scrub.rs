@@ -368,3 +368,74 @@ async fn kingfisher_removes_a_fake_token_in_process() {
     assert_eq!(got.findings[0].scrubber, "secrets");
     assert!(got.servable(SUCCESS, 800));
 }
+
+#[tokio::test]
+async fn a_hosted_scrubber_after_one_that_did_not_answer_is_not_called() {
+    // An optional local scrubber that is down has cleaned nothing, so the
+    // hosted one after it would read raw text. It is skipped instead, and
+    // counts as unavailable, whether it is required or not.
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let text = "token sk-local-1234";
+    let (down, _) = serve(
+        "down",
+        "/scrub",
+        200,
+        json!({"unavailable": "busy"}),
+        &order,
+    )
+    .await;
+    let (clean, _) = serve("clean", "/scrub", 200, findings(&[]), &order).await;
+    let (hosted, hosted_seen) = serve("hosted", "/scrub", 200, findings(&[]), &order).await;
+    for required in [false, true] {
+        let pipeline = Pipeline::new(vec![
+            stage("clean", &clean, true, Egress::Local),
+            stage("down", &down, false, Egress::Local),
+            stage("hosted", &hosted, required, Egress::Hosted),
+        ]);
+        let got = pipeline.run(text, &context(Destination::Egress)).await;
+        assert!(
+            hosted_seen.lock().unwrap().is_empty(),
+            "required={required}"
+        );
+        assert_eq!(
+            got.verdicts[2].unavailable.as_deref(),
+            Some(lattice_shell::scrub::NOT_CLEANED)
+        );
+        assert_eq!(got.servable(SUCCESS, 800), !required);
+    }
+    // A required local scrubber that is down withholds it too.
+    let pipeline = Pipeline::new(vec![
+        stage("down", &down, true, Egress::Local),
+        stage("hosted", &hosted, false, Egress::Hosted),
+    ]);
+    let got = pipeline.run(text, &context(Destination::Egress)).await;
+    assert!(hosted_seen.lock().unwrap().is_empty());
+    assert!(!got.servable(SUCCESS, 800));
+}
+
+#[tokio::test]
+async fn a_scrubber_that_never_answers_times_out_as_unavailable() {
+    // Accepts the connection and never answers.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    let quick = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let pipeline = Pipeline::new(vec![Stage {
+        name: "silent".to_string(),
+        applies_to: vec![Destination::Serve],
+        required: true,
+        egress: Egress::Local,
+        scrubber: Box::new(Http::new(quick, format!("http://{address}/scrub"))),
+    }]);
+    let got = pipeline.run("hello", &context(Destination::Serve)).await;
+    assert_eq!(got.verdicts[0].unavailable.as_deref(), Some("timed out"));
+    assert!(!got.servable(SUCCESS, 800));
+}
