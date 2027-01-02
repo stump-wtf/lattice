@@ -19,6 +19,9 @@
 //!   and egress, the guard, generative and typed-decision clients, the
 //!   `extract` role's fixed schema, and the hosted-egress list
 //!   `check-config` prints.
+//! @review-agent 01/01/2027 - Review of #48: [`alias_embedding`] merges
+//!   field by field, because replacing `[embedding]` wholesale dropped a key
+//!   kept in `LATTICE_EMBEDDING__API_KEY` without a word.
 pub mod decision;
 pub mod extract;
 pub mod generative;
@@ -406,29 +409,44 @@ fn invalid(role: Role, message: &str) -> Error {
 
 /// Makes `[models.embedding]` and `[embedding]` one setting: a
 /// `[models.embedding]` section is copied into `embedding`, which the
-/// embedding client reads. Setting both to different models is refused,
-/// because one of them would be silently ignored.
+/// embedding client reads. Field by field, a value set on one side only is
+/// kept, and a value set on both sides to different things is refused,
+/// because one of them would be silently ignored. An `[embedding]` key from
+/// `LATTICE_EMBEDDING__API_KEY` therefore survives a move of the rest to
+/// `[models.embedding]`.
 pub fn alias_embedding(models: &Models, embedding: &mut Embedding) -> Result<(), Error> {
     let Some(section) = models.get(Role::Embedding) else {
         return Ok(());
     };
-    let from_models = Embedding {
-        endpoint: Some(section.endpoint.clone()),
-        model: Some(section.model.clone()),
-        api_key: section.api_key.clone(),
-        timeout_seconds: section.timeout_seconds,
-    };
-    if embedding.endpoint.is_none() && embedding.model.is_none() {
-        *embedding = from_models;
-        Ok(())
-    } else if *embedding == from_models {
-        Ok(())
-    } else {
-        Err(invalid(
+    let conflict = || {
+        invalid(
             Role::Embedding,
-            "set the embedding model in one of [embedding] or [models.embedding], not both",
-        ))
+            "set each embedding setting in one of [embedding] or [models.embedding], not both",
+        )
+    };
+    let mut merged = embedding.clone();
+    for (older, newer) in [
+        (&mut merged.endpoint, Some(&section.endpoint)),
+        (&mut merged.model, Some(&section.model)),
+        (&mut merged.api_key, section.api_key.as_ref()),
+    ] {
+        match (older.as_ref(), newer) {
+            (_, None) => {}
+            (None, Some(value)) => *older = Some(value.clone()),
+            (Some(a), Some(b)) if a == b => {}
+            (Some(_), Some(_)) => return Err(conflict()),
+        }
     }
+    // `[embedding]` always carries a timeout, so only one it did not
+    // default can conflict.
+    let older_default = Embedding::default().timeout_seconds;
+    if merged.timeout_seconds == older_default {
+        merged.timeout_seconds = section.timeout_seconds;
+    } else if merged.timeout_seconds != section.timeout_seconds {
+        return Err(conflict());
+    }
+    *embedding = merged;
+    Ok(())
 }
 
 /// Why a role gave no answer. None of these is a verdict: a caller that
@@ -1071,6 +1089,37 @@ timeout_seconds = 5
         let text = "[embedding]\nendpoint = \"http://litellm:4000/v1\"\nmodel = \"bge-m3\"\n\n[models.embedding]\nkind = \"embedding\"\nendpoint = \"http://litellm:4000/v1\"\nmodel = \"other\"\negress = \"local\"\n";
         let error = resolve_file("both", text, no_env).unwrap_err();
         assert_eq!(setting(&error), "models.embedding");
+    }
+
+    /// A deployment that keeps its key in `LATTICE_EMBEDDING__API_KEY` and
+    /// moves the rest of `[embedding]` under `[models.embedding]`, as the
+    /// README's migration says, must not lose the key without a word.
+    #[test]
+    fn an_older_embedding_key_or_timeout_is_never_dropped_silently() {
+        let text = "[models.embedding]\nkind = \"embedding\"\nendpoint = \"http://litellm:4000/v1\"\nmodel = \"bge-m3\"\negress = \"local\"\n";
+        let key_only = |name: &str| match name {
+            "LATTICE_EMBEDDING__API_KEY" => Some("sk-embed".to_string()),
+            _ => None,
+        };
+        let config = resolve_file("legacy-key", text, key_only).unwrap();
+        assert_eq!(config.embedding.api_key.as_deref(), Some("sk-embed"));
+        assert_eq!(config.embedding.model.as_deref(), Some("bge-m3"));
+
+        let timeout_only = |name: &str| match name {
+            "LATTICE_EMBEDDING__TIMEOUT_SECONDS" => Some("30".to_string()),
+            _ => None,
+        };
+        let error = resolve_file("legacy-timeout", text, timeout_only).unwrap_err();
+        assert_eq!(setting(&error), "models.embedding");
+
+        let two_keys = |name: &str| match name {
+            "LATTICE_EMBEDDING__API_KEY" => Some("sk-one".to_string()),
+            "LATTICE_MODELS__EMBEDDING__API_KEY" => Some("sk-two".to_string()),
+            _ => None,
+        };
+        let error = resolve_file("legacy-two-keys", text, two_keys).unwrap_err();
+        assert_eq!(setting(&error), "models.embedding");
+        assert!(!format!("{error:?}").contains("sk-"), "{error:?}");
     }
 
     #[test]

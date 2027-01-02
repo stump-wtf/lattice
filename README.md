@@ -393,9 +393,10 @@ naming every role whose `egress` is `hosted`.
 
 `[embedding]` keeps working and is the same setting as `[models.embedding]`
 (`kind = "embedding"`): a `[models.embedding]` section is copied into
-`[embedding]`. Setting both to different models is refused at startup. To
-migrate, move the keys under `[models.embedding]` and add `kind` and
-`egress`.
+`[embedding]`. A setting made on only one side is kept, so a key left in
+`LATTICE_EMBEDDING__API_KEY` still applies; the same setting made on both
+sides to different values is refused at startup. To migrate, move the keys
+under `[models.embedding]` and add `kind` and `egress`.
 
 ## Verification
 
