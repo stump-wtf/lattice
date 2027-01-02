@@ -192,7 +192,15 @@ fn check_config_lists_the_roles_whose_content_leaves_the_fleet() {
 #[test]
 fn check_config_lists_no_hosted_roles_when_none_is_hosted() {
     let out = run(&["check-config"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
+    // An empty stdout would pass the absence check below on its own.
+    assert!(stdout.contains("listen"), "{stdout}");
     assert!(!stdout.contains("hosted"), "{stdout}");
 }
 
