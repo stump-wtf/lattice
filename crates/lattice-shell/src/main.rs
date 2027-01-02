@@ -37,6 +37,9 @@
 //!   graph holds without a vector once at startup — the retry for a run whose
 //!   embedding failed — and `lattice embed` runs that sweep on demand, with
 //!   `--all` re-embedding every run.
+//!
+//! @joestump 01/01/2027 - Added with issue #39: `check-config` notes on
+//!   stderr that the embedded graph leaves namespace isolation to Lattice.
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -184,6 +187,10 @@ async fn main() -> ExitCode {
             Ok(text) => {
                 if !quiet && let Err(error) = emit(&text) {
                     return pipe(error);
+                }
+                // Governing: ADR-0009 (embedded mode: "`check-config` says so")
+                if !quiet && let Some(note) = lattice_shell::auth::isolation_note(&config) {
+                    eprintln!("lattice: {note}");
                 }
                 ExitCode::SUCCESS
             }

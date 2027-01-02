@@ -19,6 +19,8 @@
 //!   (issue #26), for an endpoint that refused the export or was unreachable.
 //! @joestump 1/1/2027 - Added the bad-request code for a query parameter the
 //!   route cannot use (`GET /v1/runs?limit=`).
+//! @joestump 01/01/2027 - Added the forbidden code (issue #39): a valid token
+//!   without the route's scope is refused 403, not 401.
 use std::path::PathBuf;
 
 use thiserror::Error;
@@ -32,6 +34,8 @@ pub enum Code {
     Config,
     /// A request did not present a valid writer token.
     Unauthorized,
+    /// A valid token that lacks the scope the route requires.
+    Forbidden,
     /// The Engram database refused or failed.
     Database,
     /// A request body was not a well-formed OTLP export.
@@ -63,6 +67,7 @@ impl Code {
         match self {
             Code::Config => "invalid configuration",
             Code::Unauthorized => "a valid writer token is required",
+            Code::Forbidden => "the token lacks the scope this route requires",
             Code::Database => "database unavailable",
             Code::MalformedExport => "the export was not valid OTLP",
             Code::InvalidEvaluation => "the evaluation was invalid",
@@ -82,6 +87,7 @@ impl Code {
         match self {
             Code::Config => 500,
             Code::Unauthorized => 401,
+            Code::Forbidden => 403,
             Code::Database => 503,
             Code::MalformedExport => 400,
             Code::InvalidEvaluation => 400,
@@ -101,6 +107,7 @@ impl Code {
         match self {
             Code::Config => 2,
             Code::Unauthorized => 3,
+            Code::Forbidden => 3,
             Code::Database => 1,
             Code::MalformedExport => 2,
             Code::InvalidEvaluation => 2,
@@ -129,6 +136,9 @@ pub enum Error {
     /// A request did not present a valid writer token.
     #[error("a valid writer token is required")]
     Unauthorized,
+    /// A valid token without the scope the route requires.
+    #[error("the token lacks the {0} scope")]
+    Forbidden(crate::auth::Scope),
     /// The Engram database refused or failed.
     #[error("database: {0}")]
     Database(#[from] engram::Error),
@@ -183,6 +193,7 @@ impl Error {
         match self {
             Error::Config { .. } => Code::Config,
             Error::Unauthorized => Code::Unauthorized,
+            Error::Forbidden(_) => Code::Forbidden,
             Error::Database(_) => Code::Database,
             Error::MalformedExport(_) => Code::MalformedExport,
             Error::InvalidEvaluation(_) => Code::InvalidEvaluation,
@@ -237,6 +248,7 @@ impl Code {
         match self {
             Code::Config => "config",
             Code::Unauthorized => "unauthorized",
+            Code::Forbidden => "forbidden",
             Code::Database => "database",
             Code::MalformedExport => "malformed_export",
             Code::InvalidEvaluation => "invalid_evaluation",

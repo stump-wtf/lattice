@@ -10,6 +10,8 @@
 //!   build apps with zero, one or many tokens.
 //! @joestump 12/29/2026 - Added the protobuf surface: encoding parity,
 //!   shared policy, projection and refusal cases.
+//! @joestump 01/01/2027 - Added the scopes surface (issue #39): default
+//!   scopes, 403 against 401, and the namespace rule through the binary.
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -25,6 +27,7 @@ mod http;
 mod ingest;
 mod parse;
 mod protobuf;
+mod scopes;
 
 mod common {
     use std::time::Duration;
@@ -59,6 +62,8 @@ mod common {
             .map(|(name, value)| WriterToken {
                 name: (*name).to_string(),
                 value: (*value).to_string(),
+                scopes: None,
+                namespace: None,
             })
             .collect();
         App::new(config, Store::open(None).unwrap()).unwrap()
@@ -71,6 +76,8 @@ mod common {
         config.auth.writer_tokens = vec![WriterToken {
             name: WRITER.to_string(),
             value: TOKEN.to_string(),
+            scopes: None,
+            namespace: None,
         }];
         config.auth.reader_token = Some(READER_TOKEN.to_string());
         App::new(config, Store::open(None).unwrap()).unwrap()
@@ -90,6 +97,8 @@ mod common {
         config.auth.writer_tokens = vec![WriterToken {
             name: WRITER.to_string(),
             value: TOKEN.to_string(),
+            scopes: None,
+            namespace: None,
         }];
         config.embedding.endpoint = Some(endpoint.to_string());
         config.embedding.model = Some("embed-test".to_string());

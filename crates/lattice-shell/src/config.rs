@@ -23,6 +23,8 @@
 //! @review-agent 01/01/2027 - Review of #28: added `hook.timeout_seconds`,
 //!   bounded like `embedding.timeout_seconds`, because the hook posted with no
 //!   bound at all while an agent session waited on it.
+//! @joestump 01/01/2027 - Writer tokens take optional `scopes` and a
+//!   `namespace` (issue #39); `crate::auth` validates them at load.
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -76,9 +78,9 @@ impl std::fmt::Debug for Auth {
     }
 }
 
-/// One writer token. The name is attribution, not a role: any valid token may
-/// write traces. The value is never printed.
-// Governing: ADR-0004, REQ-001, REQ-003
+/// One writer token. The name is attribution; `scopes` say what the token
+/// may do and `namespace` where. The value is never printed.
+// Governing: ADR-0004, REQ-001, REQ-003; ADR-0007 ("Tokens get scopes"), ADR-0009
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WriterToken {
@@ -87,6 +89,14 @@ pub struct WriterToken {
     /// The bearer token clients present. Never printed.
     #[serde(serialize_with = "redact_value")]
     pub value: String,
+    /// What the token may do, by name (`crate::auth::Scope`). Absent means
+    /// `traces:write`, so a token configured before scopes keeps working.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<String>>,
+    /// The one namespace the token works in. Every scope but `traces:write`
+    /// needs one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace: Option<String>,
 }
 
 impl std::fmt::Debug for WriterToken {
@@ -94,6 +104,8 @@ impl std::fmt::Debug for WriterToken {
         f.debug_struct("WriterToken")
             .field("name", &self.name)
             .field("value", &"***")
+            .field("scopes", &self.scopes)
+            .field("namespace", &self.namespace)
             .finish()
     }
 }
@@ -342,7 +354,7 @@ impl Config {
                 serde_json::from_str(&value).map_err(|_| Error::Config {
                     source: ConfigError::Variable {
                         name: format!("{ENV_PREFIX}AUTH__WRITER_TOKENS"),
-                        message: "expected a JSON array of objects with string name and value"
+                        message: "expected a JSON array of objects with string name and value, and optional scopes and namespace"
                             .to_string(),
                     },
                 })?;
@@ -405,6 +417,7 @@ impl Config {
                 },
             });
         }
+        crate::auth::validate(&self.auth.writer_tokens)?;
         Ok(())
     }
 
@@ -610,6 +623,8 @@ mod tests {
                 writer_tokens: vec![WriterToken {
                     name: "alpha".to_string(),
                     value: "raw-secret-token".to_string(),
+                    scopes: None,
+                    namespace: None,
                 }],
                 reader_token: None,
             },
@@ -917,6 +932,8 @@ mod tests {
                 writer_tokens: vec![WriterToken {
                     name: "alpha".to_string(),
                     value: "raw-writer-token".to_string(),
+                    scopes: None,
+                    namespace: None,
                 }],
                 reader_token: Some("raw-reader-token".to_string()),
             },

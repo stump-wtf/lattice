@@ -1347,6 +1347,8 @@ async fn the_sweep_retries_a_run_whose_embedding_failed() {
     config.auth.writer_tokens = vec![lattice_shell::config::WriterToken {
         name: super::common::WRITER.to_string(),
         value: super::common::TOKEN.to_string(),
+        scopes: None,
+        namespace: None,
     }];
     config.embedding.endpoint = Some(dead);
     config.embedding.model = Some("embed-test".to_string());

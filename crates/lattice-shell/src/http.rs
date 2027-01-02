@@ -41,6 +41,10 @@
 //! @joestump 1/1/2027 - Added on top of issue #24: `GET /v1/runs?limit=N`
 //!   lists runs newest first, so a read-only UI can enumerate them without a
 //!   trace id. The route was reserved by `is_read_route` but unregistered.
+//!
+//! @joestump 01/01/2027 - Added with issue #39: a writer token resolves to a
+//!   `Caller` with its scopes and namespace, and a valid token without the
+//!   route's scope is refused 403 before the body is read.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -60,6 +64,7 @@ use tokio_util::sync::CancellationToken;
 use tower_http::catch_panic::CatchPanicLayer;
 use tower_http::trace::TraceLayer;
 
+use crate::auth::{self, Caller};
 use crate::config::Config;
 use crate::embedding::{Embedder, NodeKey, embed_and_store};
 use crate::error::{Code, Error};
@@ -120,7 +125,7 @@ impl App {
             .writer_tokens
             .iter()
             .map(|token| WriterDigest {
-                name: token.name.clone(),
+                caller: Caller::from_token(token),
                 digest: digest(&token.value),
             })
             .collect::<Vec<_>>()
@@ -151,9 +156,10 @@ impl App {
     }
 }
 
-/// One configured token, reduced to its name and a fixed-size digest.
+/// One configured token, reduced to the caller it resolves to and a
+/// fixed-size digest.
 struct WriterDigest {
-    name: String,
+    caller: Caller,
     digest: [u8; 32],
 }
 
@@ -165,10 +171,6 @@ struct ReaderDigest {
     digest: [u8; 32],
 }
 
-/// The authenticated writer's name, inserted by the middleware.
-#[derive(Clone)]
-struct WriterName(String);
-
 /// SHA-256 makes every comparison fixed-size, so a wrong token reveals no
 /// information about the configured token's length.
 fn digest(value: &str) -> [u8; 32] {
@@ -178,10 +180,10 @@ fn digest(value: &str) -> [u8; 32] {
     bytes
 }
 
-/// Returns the matching writer's name, comparing fixed-size digests in
-/// constant time.
-// Governing: ADR-0004, REQ-001
-fn writer_name(writers: &[WriterDigest], header: Option<&HeaderValue>) -> Option<String> {
+/// Returns the caller the matching writer token resolves to, comparing
+/// fixed-size digests in constant time.
+// Governing: ADR-0004, REQ-001; ADR-0007 ("Tokens get scopes")
+fn writer_caller(writers: &[WriterDigest], header: Option<&HeaderValue>) -> Option<Caller> {
     let value = header?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("bearer") || token.is_empty() {
@@ -191,7 +193,7 @@ fn writer_name(writers: &[WriterDigest], header: Option<&HeaderValue>) -> Option
     let mut matched = None;
     for writer in writers {
         if bool::from(writer.digest.ct_eq(&presented)) {
-            matched = Some(writer.name.clone());
+            matched = Some(writer.caller.clone());
         }
     }
     matched
@@ -216,8 +218,9 @@ fn reader_match(reader: &ReaderDigest, header: Option<&HeaderValue>) -> bool {
 
 /// Requires a bearer token before routing or reading a body. `/healthz` is
 /// public for liveness probes. The read routes take the reader token; every
-/// other route takes a writer token.
-// Governing: ADR-0004, REQ-001, REQ-003
+/// other route takes a writer token, which must carry the route's scope. A
+/// missing or wrong token is 401; a valid one without the scope is 403.
+// Governing: ADR-0004, REQ-001, REQ-003; ADR-0007 ("Tokens get scopes")
 async fn authenticate(
     State(app): State<App>,
     mut request: Request,
@@ -234,9 +237,12 @@ async fn authenticate(
         }
         return Ok(next.run(request).await);
     }
-    let name = writer_name(&app.writers, request.headers().get(AUTHORIZATION))
+    let caller = writer_caller(&app.writers, request.headers().get(AUTHORIZATION))
         .ok_or(Error::Unauthorized)?;
-    request.extensions_mut().insert(WriterName(name));
+    if let Some(scope) = auth::route_scope(path) {
+        caller.require(scope)?;
+    }
+    request.extensions_mut().insert(caller);
     Ok(next.run(request).await)
 }
 
@@ -281,6 +287,13 @@ impl IntoResponse for Error {
             response
                 .headers_mut()
                 .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        // RFC 6750's answer for a valid token that may not do this.
+        if code == Code::Forbidden {
+            response.headers_mut().insert(
+                WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer error=\"insufficient_scope\""),
+            );
         }
         response
     }
@@ -377,15 +390,20 @@ fn encoding(headers: &HeaderMap) -> Result<otel::Encoding, Error> {
 // Governing: ADR-0001, REQ-004
 async fn traces(
     State(app): State<App>,
-    Extension(WriterName(writer)): Extension<WriterName>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     body: Result<axum::body::Bytes, BytesRejection>,
 ) -> Result<Json<Accepted>, Error> {
     let encoding = encoding(&headers)?;
     let decoded = otel::decode_with_encoding(&body?, encoding, app.config.otel.message_content)?;
     let grouped = otel::group(&decoded, &app.config.eval);
-    let (traces, writes, embedding) =
-        project(app.store.clone(), grouped, &writer, app.embedder.as_deref()).await?;
+    let (traces, writes, embedding) = project(
+        app.store.clone(),
+        grouped,
+        &caller.name,
+        app.embedder.as_deref(),
+    )
+    .await?;
     Ok(Json(Accepted {
         traces,
         written: writes.written,

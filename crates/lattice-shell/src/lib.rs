@@ -9,6 +9,9 @@
 //! @joestump 01/01/2027 - Added the run-outcome hook with issue #26: the
 //!   first producer of the task outcome marker, from Claude Code's Stop and
 //!   SessionEnd events.
+//! @joestump 01/01/2027 - Added `auth` with issue #39: scoped, namespaced
+//!   tokens and the `Caller` every authenticated request resolves to.
+pub mod auth;
 pub mod config;
 pub mod embedding;
 pub mod engram;
