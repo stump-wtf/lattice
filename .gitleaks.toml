@@ -1,0 +1,14 @@
+# The repository's gitleaks configuration, used by the CI scan.
+#
+# The recorded OTLP fixture under tests/fixtures stands in for a real agent
+# harness export, so it carries synthetic secret-looking values (api keys,
+# bearer tokens, cookies). They are clearly marked sentinels and are
+# allowlisted here; everything else scans with the default rules.
+
+[extend]
+# Start from the default gitleaks rules.
+useDefault = true
+
+[[allowlists]]
+description = "the recorded Claude Code fixture carries synthetic sentinel secrets"
+paths = ['''crates/lattice-shell/tests/fixtures/''']
