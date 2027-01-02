@@ -388,10 +388,12 @@ memory whose confidence meets the threshold or whose owner confirmed it).
 
 Scrubbers run in order. Before a `hosted` one runs, the text is redacted
 with every finding so far, so it only sees what the scrubbers before it
-already cleaned. `check-config` refuses a pipeline with no required
-scrubber for `serve`, a scrubber whose name is blank, duplicated or holds a
-control character, and an endpoint that is not an http or https URL; it
-lists the hosted scrubbers in a comment above the TOML.
+already cleaned; a `hosted` one after a scrubber that did not answer is not
+called and counts as `unavailable`. `check-config` refuses a pipeline with
+no required scrubber for `serve`, a scrubber whose name is blank, duplicated
+or holds a control character, and an endpoint that is not an http or https
+URL; it lists the hosted scrubbers in a comment above the TOML, and prints
+an endpoint's user, password and query as `***`.
 `LATTICE_SCRUB__PIPELINE` is a JSON array of the same objects.
 
 @review-agent 01/02/2027 - Review of #52: `check-config` used to accept an

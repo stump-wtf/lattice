@@ -21,11 +21,16 @@
 //!   `unavailable` on every call, and a name with a control character, which
 //!   could break the `#` line `check-config` writes above the TOML. A
 //!   scrubber's name is stamped trimmed.
-//! @review-agent 01/02/2027 - Second review of #52: a hosted scrubber after
-//!   one that did not answer was still called, with text the silent
-//!   scrubber never cleaned, so an outage sent raw content off the fleet. It
-//!   is now skipped and counts as unavailable. An endpoint's user, password
-//!   and query string are printed as `***` by `check-config` and Debug.
+//! @joestump-agent 01/02/2027 - A second review of #52 found that a hosted
+//!   scrubber after one that did not answer was still called, with text the
+//!   silent scrubber never cleaned, so an outage sent raw content off the
+//!   fleet. It is now skipped and counts as unavailable. An endpoint's user,
+//!   password and query string are printed as `***` by `check-config` and
+//!   Debug.
+//! @review-agent 01/02/2027 - Review of the new head: the adapters got the
+//!   endpoint untrimmed, where `validate` accepts it padded. The line above
+//!   is re-signed: it carried my name, but no second review of mine is on
+//!   the pull request, and the change is the author's agent's.
 pub mod http;
 pub mod kingfisher;
 pub mod presidio;
@@ -357,7 +362,14 @@ impl Pipeline {
             .pipeline
             .iter()
             .map(|entry| {
-                let endpoint = entry.endpoint.clone().unwrap_or_default();
+                // `validate` reads the endpoint trimmed, so the adapters get it
+                // trimmed: reqwest refuses one padded with spaces.
+                let endpoint = entry
+                    .endpoint
+                    .as_deref()
+                    .map(str::trim)
+                    .unwrap_or_default()
+                    .to_string();
                 let scrubber: Box<dyn Scrubber> = match entry.kind {
                     Kind::Kingfisher => Box::new(kingfisher::Kingfisher::new()),
                     Kind::Presidio => Box::new(presidio::Presidio::new(client.clone(), endpoint)),

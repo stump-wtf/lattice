@@ -5,6 +5,9 @@
 //! removing a fake token in process.
 //!
 //! @joestump-agent 01/01/2027 - Added with issue #40.
+//! @review-agent 01/02/2027 - Review of #52: Presidio is asked at
+//!   `{endpoint}/analyze` with the endpoint's query kept, through the
+//!   settings and a padded endpoint.
 use std::sync::{Arc, Mutex};
 
 use axum::Json;
@@ -304,6 +307,52 @@ async fn presidio_character_offsets_are_redacted_as_bytes() {
     }]);
     let got = pipeline.run(text, &context(Destination::Egress)).await;
     assert_eq!(got.text, "Zoë met [REDACTED:PERSON]");
+}
+
+/// A fake Presidio analyzer that records the target it was asked for.
+async fn analyze(
+    State(targets): State<Arc<Mutex<Vec<String>>>>,
+    uri: axum::http::Uri,
+) -> Json<Value> {
+    targets
+        .lock()
+        .unwrap()
+        .push(format!("{}?{}", uri.path(), uri.query().unwrap_or("")));
+    Json(json!([{"entity_type": "PERSON", "start": 0, "end": 5, "score": 0.9}]))
+}
+
+#[tokio::test]
+async fn presidio_appends_analyze_to_the_path_and_keeps_the_query() {
+    // A hosted scrubber's credential can only sit in its endpoint, so this
+    // one carries a query key, and it is padded, which `validate` accepts.
+    // Built as a string, `{endpoint}/analyze` put `/analyze` inside the key.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let targets = Arc::new(Mutex::new(Vec::new()));
+    let router = axum::Router::new()
+        .route("/v1/analyze", post(analyze))
+        .with_state(targets.clone());
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+    let settings = Settings {
+        pipeline: vec![ScrubberSettings {
+            name: "pii".to_string(),
+            kind: lattice_shell::scrub::Kind::Presidio,
+            applies_to: vec![Destination::Egress, Destination::Serve],
+            required: true,
+            egress: Egress::Local,
+            endpoint: Some(format!(" http://{address}/v1?key=k ")),
+        }],
+    };
+    settings.validate().unwrap();
+    let pipeline = Pipeline::from_settings(&settings).unwrap();
+    let got = pipeline
+        .run("Alice met Bob", &context(Destination::Egress))
+        .await;
+    assert_eq!(got.verdicts[0].unavailable, None, "{:?}", got.verdicts);
+    assert_eq!(*targets.lock().unwrap(), vec!["/v1/analyze?key=k"]);
+    assert_eq!(got.text, "[REDACTED:PERSON] met Bob");
 }
 
 #[tokio::test]
