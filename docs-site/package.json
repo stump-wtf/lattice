@@ -6,7 +6,7 @@
     "docusaurus": "docusaurus",
     "build-content": "node scripts/build-docs.js",
     "start": "npm run build-content && docusaurus start",
-    "build": "npm run lint:admonitions && npm run build-content && docusaurus build",
+    "build": "npm run build-content && npm run lint:admonitions && docusaurus build",
     "clear": "docusaurus clear",
     "serve": "docusaurus serve",
     "typecheck": "tsc",
