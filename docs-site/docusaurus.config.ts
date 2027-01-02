@@ -33,6 +33,9 @@ const config: Config = {
   projectName: 'lattice',
 
   onBrokenLinks: 'throw',
+  // Default is 'warn', so a link to a heading that was renamed or removed
+  // built a green site with a link that scrolled nowhere.
+  onBrokenAnchors: 'throw',
 
   markdown: {
     format: 'detect',
@@ -97,8 +100,10 @@ const config: Config = {
           position: 'left',
           label: 'Specifications',
         },
+        // The repository, not a Pages site: switchman publishes docs on
+        // neither host, so https://stump-wtf.github.io/switchman/ is a 404.
         {
-          href: 'https://stump-wtf.github.io/switchman/',
+          href: 'https://github.com/stump-wtf/switchman',
           label: 'Switchman',
           position: 'right',
         },
