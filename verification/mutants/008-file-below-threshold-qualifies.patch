@@ -1,0 +1,24 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 96f0a82..dca0620 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -1209,8 +1209,7 @@ pub mod scrub {
+     pub open spec fn spec_source_qualifies(source: Source, threshold_milli: u32) -> bool {
+         match source {
+             Source::Run { task } => task == TaskResult::Success,
+-            Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+-                || confidence_milli >= threshold_milli,
++            Source::File { confidence_milli, owner_confirmed } => true,
+         }
+     }
+ 
+@@ -1267,8 +1266,7 @@ pub mod scrub {
+                 TaskResult::Success => true,
+                 TaskResult::Partial | TaskResult::Failure | TaskResult::Unknown => false,
+             },
+-            Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+-                || confidence_milli >= threshold_milli,
++            Source::File { confidence_milli, owner_confirmed } => true,
+         };
+         every && any && qualifies
+     }

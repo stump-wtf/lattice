@@ -1,0 +1,39 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 96f0a82..9d2321a 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -1201,7 +1201,8 @@ pub mod scrub {
+         &&& forall|i: int|
+             0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required ==> verdicts[i].answered
+         &&& exists|i: int|
+-            0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required && verdicts[i].answered
++            0 <= i < verdicts.len() && (((#[trigger] verdicts[i]).required && verdicts[i].answered)
++                || (!verdicts[i].required && !verdicts[i].answered))
+     }
+ 
+     /// A run qualifies on success; a file memory on confidence at or over the
+@@ -1238,19 +1239,20 @@ pub mod scrub {
+                 every == (forall|j: int|
+                     0 <= j < i && (#[trigger] verdicts@[j]).required ==> verdicts@[j].answered),
+                 any == (exists|j: int|
+-                    0 <= j < i && (#[trigger] verdicts@[j]).required && verdicts@[j].answered),
++                    0 <= j < i && (((#[trigger] verdicts@[j]).required && verdicts@[j].answered)
++                        || (!verdicts@[j].required && !verdicts@[j].answered))),
+             decreases verdicts.len() - i,
+         {
+             let verdict = verdicts[i];
+             if verdict.required && !verdict.answered {
+                 every = false;
+             }
+-            if verdict.required && verdict.answered {
++            if (verdict.required && verdict.answered) || (!verdict.required && !verdict.answered) {
+                 any = true;
+             }
+             proof {
+-                if verdict.required && verdict.answered {
+-                    assert(verdicts@[i as int].required && verdicts@[i as int].answered);
++                if (verdict.required && verdict.answered) || (!verdict.required && !verdict.answered) {
++                    assert(verdicts@[i as int] == verdict);
+                 }
+                 if !every {
+                     if !(verdict.required && !verdict.answered) {

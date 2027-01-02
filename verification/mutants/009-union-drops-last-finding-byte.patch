@@ -1,0 +1,22 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 96f0a82..13dfc87 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -818,7 +818,7 @@ pub mod scrub {
+ 
+     /// Whether a finding covers a byte.
+     pub open spec fn spec_covers(finding: Finding, byte: int) -> bool {
+-        finding.start <= byte && byte < finding.end
++        finding.start <= byte && byte < finding.end - 1
+     }
+ 
+     /// Whether any of the first `count` findings covers a byte.
+@@ -906,7 +906,7 @@ pub mod scrub {
+         {
+             let finding = findings[k];
+             let stop = if finding.end < len {
+-                finding.end
++                if finding.end > 0 { finding.end - 1 } else { 0 }
+             } else {
+                 len
+             };

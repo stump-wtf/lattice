@@ -1,0 +1,22 @@
+diff --git a/crates/lattice-decision-core/src/lib.rs b/crates/lattice-decision-core/src/lib.rs
+index 96f0a82..1fdd388 100644
+--- a/crates/lattice-decision-core/src/lib.rs
++++ b/crates/lattice-decision-core/src/lib.rs
+@@ -1198,8 +1198,6 @@ pub mod scrub {
+ 
+     /// Every required scrubber answered, and at least one did.
+     pub open spec fn spec_required_answered(verdicts: Seq<Verdict>) -> bool {
+-        &&& forall|i: int|
+-            0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required ==> verdicts[i].answered
+         &&& exists|i: int|
+             0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required && verdicts[i].answered
+     }
+@@ -1270,7 +1268,7 @@ pub mod scrub {
+             Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+                 || confidence_milli >= threshold_milli,
+         };
+-        every && any && qualifies
++        any && qualifies
+     }
+ 
+     /// Safety: a required scrubber that did not answer withholds the
