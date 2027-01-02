@@ -91,13 +91,13 @@ no token configured, `serve` refuses a non-loopback listen address at startup;
 
 A writer token may carry `scopes` and a `namespace` (ADR-0007, ADR-0009,
 `src/auth.rs`). No `scopes` means `["traces:write"]`. Every other scope
-(`memories:read`, `memories:write`, `files:write`, `skills:read`,
-`memories:admin`) needs a `namespace`; an unknown scope or a missing
-namespace is refused at load, naming the token, never its value. The auth
-layer inserts a `Caller { name, scopes, namespace }` extension; a route's
-scope lives in `auth::route_scope`, and a handler that decides per call uses
-`Caller::require`. A valid token without the scope is `403`; a missing or
-wrong one stays `401`.
+(`memories:read`, `memories:write`, `files:write`, `files:read`,
+`skills:read`, `memories:admin`) needs a `namespace`; an unknown scope or a
+missing namespace is refused at load, naming the token, never its value.
+The auth layer inserts a `Caller { name, scopes, namespace }` extension; a
+route's scope lives in `auth::route_scope`, and a handler that decides per
+call uses `Caller::require`. A valid token without the scope is `403`; a
+missing or wrong one stays `401`.
 
 `POST /v1/traces` requires `Authorization: Bearer <token>` matching a
 configured writer token, and `GET /v1/runs` with its `{trace}` and `/similar`

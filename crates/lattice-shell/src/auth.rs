@@ -13,6 +13,9 @@
 //! @joestump 01/01/2027 - Added with issue #39: scopes and a namespace on
 //!   named tokens, the `Caller` the auth layer resolves, and the check that
 //!   refuses a memory, file or skill scope on a token with no namespace.
+//! @review-agent 01/02/2027 - Review of #47: added the seventh scope,
+//!   `files:read`, which ADR-0011 wrote into ADR-0007's list while this
+//!   branch was open, so `Scope::ALL` is the ADR's list again.
 use std::collections::HashSet;
 
 use crate::config::{Config, WriterToken};
@@ -31,6 +34,8 @@ pub enum Scope {
     MemoriesWrite,
     /// Ingest files.
     FilesWrite,
+    /// Read a file's bytes back, through Lattice (ADR-0011).
+    FilesRead,
     /// List and read promoted skills.
     SkillsRead,
     /// Forget any memory in the namespace, not only the caller's own.
@@ -39,11 +44,12 @@ pub enum Scope {
 
 impl Scope {
     /// Every scope, in the order the ADR lists them.
-    pub const ALL: [Scope; 6] = [
+    pub const ALL: [Scope; 7] = [
         Scope::TracesWrite,
         Scope::MemoriesRead,
         Scope::MemoriesWrite,
         Scope::FilesWrite,
+        Scope::FilesRead,
         Scope::SkillsRead,
         Scope::MemoriesAdmin,
     ];
@@ -59,6 +65,7 @@ impl Scope {
             Scope::MemoriesRead => "memories:read",
             Scope::MemoriesWrite => "memories:write",
             Scope::FilesWrite => "files:write",
+            Scope::FilesRead => "files:read",
             Scope::SkillsRead => "skills:read",
             Scope::MemoriesAdmin => "memories:admin",
         }
@@ -98,7 +105,8 @@ impl std::str::FromStr for Scope {
 pub struct Caller {
     /// The token's name: the attribution logged and stored.
     pub name: String,
-    /// What the token may do. Never empty.
+    /// What the token may do. Empty only for a token that bypassed load
+    /// validation with a scope that does not parse: that one may do nothing.
     pub scopes: Vec<Scope>,
     /// The one namespace the token works in; `None` only for a token that
     /// may write traces and nothing else.
@@ -248,6 +256,24 @@ mod tests {
             assert_eq!(scope.as_str().parse::<Scope>(), Ok(scope));
         }
         assert!("traces:read".parse::<Scope>().is_err());
+    }
+
+    /// The list is ADR-0007's, in its order: a scope the ADR gains is a
+    /// scope here, so `check-config` never refuses a name the ADR allows.
+    #[test]
+    fn the_scopes_are_the_seven_names_adr_0007_lists_in_order() {
+        assert_eq!(
+            Scope::ALL.map(Scope::as_str),
+            [
+                "traces:write",
+                "memories:read",
+                "memories:write",
+                "files:write",
+                "files:read",
+                "skills:read",
+                "memories:admin",
+            ]
+        );
     }
 
     #[test]

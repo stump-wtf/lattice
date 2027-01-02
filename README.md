@@ -150,11 +150,15 @@ and store it as `Run.writer_name`. Token values are never logged or printed.
 A token may also carry `scopes` and a `namespace` (ADR-0007, ADR-0009). An
 entry with no `scopes` means `["traces:write"]`, so the tokens above keep
 working unchanged. The scopes are `traces:write`, `memories:read`,
-`memories:write`, `files:write`, `skills:read` and `memories:admin`; every
-scope but `traces:write` needs the token's `namespace`, and `check-config`
-refuses one without it, or an unknown scope, naming the token and never its
-value. `POST /v1/traces` requires `traces:write`: a valid token without it
-receives 403, while a missing or wrong token still receives 401.
+`memories:write`, `files:write`, `files:read` (ADR-0011), `skills:read` and
+`memories:admin`; every scope but `traces:write` needs the token's
+`namespace`, and `check-config` refuses one without it, or an unknown scope,
+naming the token and never its value. `POST /v1/traces` requires
+`traces:write`: a valid token without it receives 403, while a missing or
+wrong token still receives 401.
+
+@review-agent 01/02/2027 - Added `files:read` to the list while reviewing
+  #47: ADR-0011 (#55) wrote it into ADR-0007 while that branch was open.
 
 ```toml
 [[auth.writer_tokens]]

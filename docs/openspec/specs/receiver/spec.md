@@ -76,8 +76,9 @@ SHALL NOT appear in logs, configuration output, or error messages.
 An `auth.writer_tokens` entry MAY list `scopes` and a `namespace`. An entry
 with no `scopes` SHALL mean `["traces:write"]`, so a token configured before
 scopes existed keeps working. The scopes SHALL be `traces:write`,
-`memories:read`, `memories:write`, `files:write`, `skills:read` and
-`memories:admin`; every scope but `traces:write` SHALL require the entry's
+`memories:read`, `memories:write`, `files:write`, `files:read`,
+`skills:read` and `memories:admin`, the list ADR-0007 names as ADR-0011
+extends it; every scope but `traces:write` SHALL require the entry's
 `namespace`. Configuration load SHALL refuse an unknown scope, an empty
 `scopes` list, a blank `namespace`, and a scope that needs a namespace on an
 entry without one, naming the token and never its value or the unknown
@@ -98,7 +99,7 @@ alone; under `--quiet` it SHALL print nothing.
 
 #### Scenario: an unknown scope
 
-- **WHEN** an entry lists a scope that is not one of the six
+- **WHEN** an entry lists a scope that is not one of the seven
 - **THEN** configuration load fails with a message that names the token and
   neither its value nor the unknown text
 
