@@ -50,7 +50,8 @@
 //! @joestump 01/01/2027 - Review of #49: namespace registration is one
 //!   transaction with a unique graph number, so two stores over one database
 //!   cannot hand two namespaces one graph; a registry entry on the trace
-//!   graph is refused before the memory schema is applied there.
+//!   graph is refused before the memory schema is applied there. A walk
+//!   without history follows no relation a superseded memory asserted.
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -848,7 +849,8 @@ impl MemoryStore {
 
 /// The walk: from each match through the entities it mentions, out along
 /// `RELATES` edges up to `hops - 1` of them, to the memories mentioning what
-/// it reached. Each related memory is kept once, at its fewest hops from the
+/// it reached. Without history a `RELATES` edge is followed only while the
+/// memory that asserted it is current: a superseded fact joins nothing. Each related memory is kept once, at its fewest hops from the
 /// best match reaching it, and answered nearest first.
 fn walk(
     session: &mut Session,
@@ -862,6 +864,9 @@ fn walk(
         "UNWIND $ids AS start
          MATCH (m:Memory {{memory_id: start}})-[:MENTIONS]->(e:Entity)
          MATCH p = (e)-[:RELATES*0..{relates}]-(f:Entity)
+         WHERE $history OR all(rel IN relationships(p) WHERE EXISTS {{
+             MATCH (asserted:Memory {{memory_id: rel.memory_id}}) WHERE asserted.valid_to IS NULL
+         }})
          MATCH (f)<-[:MENTIONS]-(r:Memory)
          WHERE NOT r.memory_id IN $ids AND ($history OR r.valid_to IS NULL)
          RETURN start, r.memory_id, f.name, min(length(p)) AS steps"

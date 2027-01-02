@@ -559,6 +559,75 @@ async fn the_walk_skips_superseded_memories_unless_history_is_asked_for() {
     assert_eq!(ids(&history), vec![a.as_str(), b.as_str()]);
 }
 
+/// "Joe uses Acme" was superseded, so the relation it asserted is history
+/// too: a default walk from a memory about Joe must not reach Acme through
+/// it, while a walk with history does.
+#[tokio::test]
+async fn the_walk_follows_no_relation_a_superseded_memory_asserted() {
+    let store = memories();
+    let joe = ns("joe");
+    let fake = Fake::default();
+    let mut old = memory(
+        "Joe uses Acme for electricity",
+        vec![
+            entity("Joe", EntityKind::Person, &[]),
+            entity("Acme", EntityKind::Organisation, &[]),
+        ],
+    );
+    old.relations = vec![Relation {
+        subject: "Joe".to_string(),
+        predicate: "uses".to_string(),
+        object: "Acme".to_string(),
+    }];
+    let old = store.save(&fake, &joe, &old).await.unwrap();
+    let newer = store
+        .save(&fake, &joe, &memory("switched supplier in June", vec![]))
+        .await
+        .unwrap();
+    store.supersede(&joe, &newer, &old).unwrap();
+    let dublin = store
+        .save(
+            &fake,
+            &joe,
+            &memory(
+                "Joe lives in Dublin",
+                vec![entity("Joe", EntityKind::Person, &[])],
+            ),
+        )
+        .await
+        .unwrap();
+    let acme = store
+        .save(
+            &fake,
+            &joe,
+            &memory(
+                "the depot closes at five",
+                vec![entity("Acme", EntityKind::Organisation, &[])],
+            ),
+        )
+        .await
+        .unwrap();
+    let query = Query {
+        limit: 1,
+        ..Query::new("Joe lives in Dublin")
+    };
+
+    let current = store.search(&fake, &joe, &query).await.unwrap();
+    assert_eq!(ids(&current), vec![dublin.as_str()]);
+    let history = store
+        .search(
+            &fake,
+            &joe,
+            &Query {
+                include_history: true,
+                ..query
+            },
+        )
+        .await
+        .unwrap();
+    assert!(ids(&history).contains(&acme.as_str()), "{history:?}");
+}
+
 #[tokio::test]
 async fn merging_two_entities_moves_their_mentions_relations_and_names() {
     let store = memories();
