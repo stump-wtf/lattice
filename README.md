@@ -295,7 +295,7 @@ Layered, each layer overriding the one before:
    `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
    `LATTICE_OTEL__MESSAGE_CONTENT`,
    `LATTICE_HOOK__ENDPOINT`, `LATTICE_HOOK__TOKEN`, `LATTICE_HOOK__AGENT`,
-   `LATTICE_HOOK__TIMEOUT_SECONDS`.
+   `LATTICE_HOOK__TIMEOUT_SECONDS`, `LATTICE_SCRUB__PIPELINE`.
 4. Flags.
 
 Unknown settings are rejected. An empty variable is unset. Print the
@@ -353,6 +353,58 @@ The endpoint carries `/v1` because the binary posts to
 [embedding]
 endpoint = "http://litellm:4000/v1"
 model = "text-embedding-3-small"
+```
+
+### Scrubbers
+
+@joestump-agent 01/01/2027 - Added with issue #40 (ADR-0010).
+
+Scrubbers say what to remove; Lattice removes it. Each one answers a text
+and its context (namespace, source kind, destination) with findings, byte
+ranges with a category, a confidence and the scrubber's name, or with
+`unavailable`. None returns text. Lattice takes the union of every finding
+and replaces each run of it once, as `[REDACTED:<category>]`. The union,
+the redaction and the servable rule are decided in the proved core: content
+goes to a destination only when every required scrubber for it answered, at
+least one did, and its source qualifies (a run that succeeded, or a file
+memory whose confidence meets the threshold or whose owner confirmed it).
+
+| Key | Default | Meaning |
+|---|---|---|
+| `name` | required | Unique; stamped on every finding it reports |
+| `kind` | required | `kingfisher`, `presidio` or `http` |
+| `applies_to` | required | Any of `store`, `serve`, `egress` |
+| `required` | `true` | Whether its `unavailable` withholds the content |
+| `egress` | `local` | `hosted` when it sends content off the fleet |
+| `endpoint` | unset | The service URL, for `presidio` and `http` |
+
+- `kingfisher` runs Kingfisher's built-in secret rules in process. Live
+  validation is off and no setting turns it on.
+- `presidio` calls a Presidio analyzer's `POST {endpoint}/analyze` only.
+- `http` is one call: `POST {endpoint}` with `{text, context}`, answered by
+  `{"findings": [{"start", "end", "category", "confidence"}]}` or
+  `{"unavailable": "<reason>"}`. A refusal, a timeout or an unparseable
+  answer counts as `unavailable`.
+
+Scrubbers run in order. Before a `hosted` one runs, the text is redacted
+with every finding so far, so it only sees what the scrubbers before it
+already cleaned. `check-config` refuses a pipeline with no required
+scrubber for `serve`, and lists the hosted scrubbers in a comment above the
+TOML. `LATTICE_SCRUB__PIPELINE` is a JSON array of the same objects.
+
+```toml
+[[scrub.pipeline]]
+name = "secrets"
+kind = "kingfisher"
+applies_to = ["store", "serve", "egress"]
+
+[[scrub.pipeline]]
+name = "medical"
+kind = "http"
+endpoint = "https://phi-scrub.internal/v1/scrub"
+egress = "hosted"
+required = false
+applies_to = ["egress"]
 ```
 
 ## Verification

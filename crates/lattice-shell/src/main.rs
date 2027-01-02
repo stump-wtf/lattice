@@ -24,6 +24,10 @@
 //! @joestump 01/01/2027 - Review of #28: `outcome <run-id> <result>` posts
 //!   the outcome external evidence gives a run — a Switchboard complete, a
 //!   merged PR, CI green — through the same terminal span.
+//! @joestump-agent 01/01/2027 - Added with issue #40: `check-config` lists
+//!   the scrubbers with `egress = "hosted"` in a comment above the TOML.
+//!   Help is no longer wrapped to the terminal, which a dependency of the
+//!   `kingfisher` scrubber had switched on.
 //!
 //! @review-agent 01/01/2027 - Review of #28: `hook` leaves through
 //!   `fail_hook`, because Claude Code takes exit code 2 from a Stop hook as
@@ -50,7 +54,9 @@ use lattice_shell::http::{self, App};
 use lattice_shell::store::Store;
 
 #[derive(Parser)]
-#[command(name = "lattice", version, about)]
+// `term_width = 0` keeps help as written: Kingfisher's dependencies turn on
+// clap's `wrap_help`, which would wrap it to the terminal.
+#[command(name = "lattice", version, about, term_width = 0)]
 struct Cli {
     /// Path to a TOML config file. Without it, configuration comes from
     /// `LATTICE_CONFIG`, the environment and defaults alone.
@@ -182,6 +188,17 @@ async fn main() -> ExitCode {
     match cli.command {
         Command::CheckConfig { quiet } => match toml::to_string_pretty(&config) {
             Ok(text) => {
+                // Governing: ADR-0010 (`check-config` lists every hosted
+                // scrubber). A comment, so stdout stays TOML.
+                let hosted = config.scrub.hosted();
+                let text = if hosted.is_empty() {
+                    text
+                } else {
+                    format!(
+                        "# Scrubbers that send content off the fleet (egress = \"hosted\"): {}\n{text}",
+                        hosted.join(", ")
+                    )
+                };
                 if !quiet && let Err(error) = emit(&text) {
                     return pipe(error);
                 }

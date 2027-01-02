@@ -10,6 +10,7 @@
 //!   build apps with zero, one or many tokens.
 //! @joestump 12/29/2026 - Added the protobuf surface: encoding parity,
 //!   shared policy, projection and refusal cases.
+//! @joestump-agent 01/01/2027 - Added the scrubber pipeline (issue #40).
 // `clippy.toml` allows these inside a `#[test]`, which leaves out the helpers.
 #![allow(
     clippy::arithmetic_side_effects,
@@ -25,6 +26,7 @@ mod http;
 mod ingest;
 mod parse;
 mod protobuf;
+mod scrub;
 
 mod common {
     use std::time::Duration;

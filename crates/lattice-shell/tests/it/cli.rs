@@ -5,6 +5,10 @@
 //!
 //! @joestump-agent 12/30/2026 - Added with issue #8: the `similar` command,
 //!   run through the built binary against a directory on disk.
+//!
+//! @joestump-agent 01/01/2027 - Added with issue #40: `check-config` refuses
+//!   a scrubber pipeline with no required scrubber for `serve`, and lists
+//!   the hosted scrubbers.
 use std::process::{Command, Output};
 
 /// The binary cargo built, with none of the developer's own settings.
@@ -964,4 +968,63 @@ fn the_hook_command_never_blocks_the_agent() {
         "every other command keeps the table's code"
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Writes a config file under the temp directory and returns its path.
+fn scrub_config(name: &str, text: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("lattice-cli-scrub-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+#[test]
+fn check_config_refuses_a_pipeline_with_no_required_serve_scrubber() {
+    let path = scrub_config(
+        "no-serve.toml",
+        "[[scrub.pipeline]]\nname = \"secrets\"\nkind = \"kingfisher\"\napplies_to = [\"store\"]\n\n[[scrub.pipeline]]\nname = \"pii\"\nkind = \"http\"\nendpoint = \"http://127.0.0.1:9\"\nrequired = false\napplies_to = [\"serve\"]\n",
+    );
+    let out = run(&["--config", path.to_str().unwrap(), "check-config"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("scrub.pipeline"), "{stderr}");
+    assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn check_config_lists_hosted_scrubbers_and_stays_toml() {
+    let path = scrub_config(
+        "hosted.toml",
+        "[[scrub.pipeline]]\nname = \"secrets\"\nkind = \"kingfisher\"\napplies_to = [\"store\", \"serve\", \"egress\"]\n\n[[scrub.pipeline]]\nname = \"medical\"\nkind = \"http\"\nendpoint = \"https://phi-scrub.internal/v1/scrub\"\negress = \"hosted\"\nrequired = false\napplies_to = [\"egress\"]\n",
+    );
+    let out = run(&["--config", path.to_str().unwrap(), "check-config"]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let first = stdout.lines().next().unwrap();
+    assert!(
+        first.starts_with('#') && first.contains("medical"),
+        "{stdout}"
+    );
+    assert!(!first.contains("secrets"), "{stdout}");
+    let parsed: toml::Value = toml::from_str(&stdout).unwrap();
+    assert_eq!(
+        parsed["scrub"]["pipeline"][1]["egress"].as_str(),
+        Some("hosted")
+    );
+    assert!(out.stderr.is_empty());
+
+    let quiet = run(&[
+        "--config",
+        path.to_str().unwrap(),
+        "check-config",
+        "--quiet",
+    ]);
+    assert_eq!(quiet.status.code(), Some(0));
+    assert!(quiet.stdout.is_empty());
 }

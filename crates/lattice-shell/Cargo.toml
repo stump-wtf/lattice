@@ -16,6 +16,10 @@ lattice-decision-core.workspace = true
 axum = { version = "0.8", features = ["macros"] }
 clap = { version = "4", features = ["derive"] }
 engram = { git = "https://github.com/dsamford/engram", tag = "v0.3.1", default-features = false }
+# In-process secret rules for the `kingfisher` scrubber. Never enable the
+# `validation` feature: a found credential is never sent to its provider.
+# 1.x is the line that builds on the workspace's Rust 1.96.
+kingfisher-scanner = { version = "1.1.0", default-features = false }
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "server-graceful", "service", "http1"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

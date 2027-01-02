@@ -98,6 +98,15 @@ on the `ingested` log line and as `Run.writer_name`. `lattice show` and
 `similar` take `--url` and `--token` to read through a running server, which
 is how a run is read back while `serve` holds the data directory.
 
+`scrub.pipeline` (`LATTICE_SCRUB__PIPELINE`, a JSON array) lists the
+scrubbers in order (ADR-0010). A scrubber returns findings or `unavailable`,
+never text; the core takes the union, plans the one redaction and decides
+servable. A pipeline with no required scrubber for `serve` is refused;
+`check-config` lists `egress = "hosted"` scrubbers in a TOML comment. The
+`kingfisher` adapter links Vectorscan, a native C++ library: the image
+builds it from source, and its rule set takes seconds to compile on first
+use.
+
 ## Tests
 
 - `tests/it/main.rs` is one binary with a module per surface: `http`
@@ -105,6 +114,8 @@ is how a run is read back while `serve` holds the data directory.
   (database on disk, real socket, header timeout, shutdown, refused request
   answered before the body is sent, both content policies and the store
   property allowlist), `protobuf` (JSON/protobuf parity, policy and refusals),
+  `scrub` (fake `http` and Presidio scrubbers on real listeners, and
+  Kingfisher in process),
   `cli` (the built binary: exit codes, streams,
   `--help` snapshots, loopback startup rule, captured-output secret checks,
   unknown policy startup failure), `parse` (proptest: no input panics).

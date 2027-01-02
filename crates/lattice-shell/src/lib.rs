@@ -9,6 +9,7 @@
 //! @joestump 01/01/2027 - Added the run-outcome hook with issue #26: the
 //!   first producer of the task outcome marker, from Claude Code's Stop and
 //!   SessionEnd events.
+//! @joestump-agent 01/01/2027 - Added the scrubber pipeline with issue #40.
 pub mod config;
 pub mod embedding;
 pub mod engram;
@@ -17,4 +18,5 @@ pub mod eval;
 pub mod hook;
 pub mod http;
 pub mod otel;
+pub mod scrub;
 pub mod store;

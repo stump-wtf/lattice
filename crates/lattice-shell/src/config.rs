@@ -23,6 +23,8 @@
 //! @review-agent 01/01/2027 - Review of #28: added `hook.timeout_seconds`,
 //!   bounded like `embedding.timeout_seconds`, because the hook posted with no
 //!   bound at all while an agent session waited on it.
+//! @joestump-agent 01/01/2027 - Added the `scrub` section (issue #40): the
+//!   scrubber pipeline, whose types and checks live in `crate::scrub`.
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -49,6 +51,8 @@ pub struct Config {
     pub otel: Otel,
     /// Who may write traces.
     pub auth: Auth,
+    /// The scrubber pipeline (ADR-0010).
+    pub scrub: crate::scrub::Settings,
 }
 
 /// Named bearer tokens for the trace receiver. An empty list is valid on a
@@ -255,6 +259,7 @@ impl Default for Config {
             embedding: Embedding::default(),
             otel: Otel::default(),
             auth: Auth::default(),
+            scrub: crate::scrub::Settings::default(),
         }
     }
 }
@@ -350,6 +355,14 @@ impl Config {
         if let Some(value) = pick(&env, "AUTH__READER_TOKEN")? {
             config.auth.reader_token = Some(value);
         }
+        if let Some(value) = pick::<String>(&env, "SCRUB__PIPELINE")? {
+            config.scrub.pipeline = serde_json::from_str(&value).map_err(|_| Error::Config {
+                source: ConfigError::Variable {
+                    name: format!("{ENV_PREFIX}SCRUB__PIPELINE"),
+                    message: "expected a JSON array of scrubber objects".to_string(),
+                },
+            })?;
+        }
         config.validate()?;
         Ok(config)
     }
@@ -405,7 +418,7 @@ impl Config {
                 },
             });
         }
-        Ok(())
+        self.scrub.validate()
     }
 
     fn from_file(path: &PathBuf) -> Result<Self, Error> {
