@@ -79,7 +79,9 @@ Every role keeps the embedding role's timeout and breaker. Every verdict is
 stored as an `Evaluation` with the model, kind and rubric version, as
 ADR-0002 requires for judges.
 
-Scrubbing runs in a fixed order, and the core decides:
+Scrubbing runs in the order below, and the core decides. ADR-0010 turns
+steps 1 and 2 into a configured pipeline of pluggable scrubbers; what
+follows is its default pipeline.
 
 1. **Deterministic first, from libraries, not our own patterns.** Secrets go
    through Kingfisher's `kingfisher-scanner` crate (Apache-2.0, in process,
