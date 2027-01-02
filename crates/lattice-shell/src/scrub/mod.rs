@@ -15,6 +15,12 @@
 //!   the `kingfisher`, `presidio` and `http` adapters, the pipeline and its
 //!   configuration. The `model` adapter waits for the model roles (ADR-0006)
 //!   and is refused as an unknown kind until then.
+//! @review-agent 01/02/2027 - Review of #52: `validate` refuses an endpoint
+//!   reqwest cannot call (not a URL, or a scheme other than http and https),
+//!   which until now passed `check-config` and left the scrubber
+//!   `unavailable` on every call, and a name with a control character, which
+//!   could break the `#` line `check-config` writes above the TOML. A
+//!   scrubber's name is stamped trimmed.
 pub mod http;
 pub mod kingfisher;
 pub mod presidio;
@@ -147,18 +153,19 @@ fn required_by_default() -> bool {
 
 impl Settings {
     /// Refuses a pipeline that cannot work: an unnamed or duplicated
-    /// scrubber, one that guards nothing, an endpoint missing or misplaced,
-    /// and a pipeline with no required scrubber for `serve`. An empty
-    /// pipeline is accepted; the servable rule then withholds everything.
+    /// scrubber, one that guards nothing, an endpoint missing, misplaced or
+    /// not an http or https URL, and a pipeline with no required scrubber for
+    /// `serve`. An empty pipeline is accepted; the servable rule then
+    /// withholds everything.
     // Governing: ADR-0010 (`check-config` refuses a pipeline that has no
     // required scrubber for `serve`)
     pub fn validate(&self) -> Result<(), Error> {
         let mut names = HashSet::new();
         for (index, scrubber) in self.pipeline.iter().enumerate() {
             let name = scrubber.name.trim();
-            if name.is_empty() || !names.insert(name) {
+            if name.is_empty() || name.chars().any(char::is_control) || !names.insert(name) {
                 return Err(invalid(format!(
-                    "scrubber {index} needs a non-empty name, and names must be unique"
+                    "scrubber {index} needs a non-empty name with no control characters, and names must be unique"
                 )));
             }
             if scrubber.applies_to.is_empty() {
@@ -169,17 +176,37 @@ impl Settings {
             let endpoint = scrubber
                 .endpoint
                 .as_deref()
-                .is_some_and(|url| !url.trim().is_empty());
+                .map(str::trim)
+                .filter(|url| !url.is_empty());
             match scrubber.kind {
-                Kind::Kingfisher if endpoint => {
+                Kind::Kingfisher if endpoint.is_some() => {
                     return Err(invalid(format!(
                         "scrubber {name:?} runs in process and takes no endpoint"
                     )));
                 }
-                Kind::Presidio | Kind::Http if !endpoint => {
-                    return Err(invalid(format!("scrubber {name:?} needs an endpoint")));
+                Kind::Presidio | Kind::Http => {
+                    let Some(endpoint) = endpoint else {
+                        return Err(invalid(format!("scrubber {name:?} needs an endpoint")));
+                    };
+                    // An endpoint reqwest refuses leaves the scrubber `unavailable`
+                    // on every call. That fails closed, but nothing shows it until
+                    // content is due, so `check-config` catches it here instead.
+                    match reqwest::Url::parse(endpoint) {
+                        Ok(url) if matches!(url.scheme(), "http" | "https") => {}
+                        Ok(url) => {
+                            return Err(invalid(format!(
+                                "scrubber {name:?} needs an http or https endpoint, not {:?}",
+                                url.scheme()
+                            )));
+                        }
+                        Err(_) => {
+                            return Err(invalid(format!(
+                                "scrubber {name:?} has an endpoint that is not a URL"
+                            )));
+                        }
+                    }
                 }
-                Kind::Kingfisher | Kind::Presidio | Kind::Http => {}
+                Kind::Kingfisher => {}
             }
         }
         if !self.pipeline.is_empty()
@@ -200,7 +227,7 @@ impl Settings {
         self.pipeline
             .iter()
             .filter(|scrubber| scrubber.egress == Egress::Hosted)
-            .map(|scrubber| scrubber.name.as_str())
+            .map(|scrubber| scrubber.name.trim())
             .collect()
     }
 }
@@ -283,7 +310,7 @@ impl Pipeline {
                     Kind::Http => Box::new(http::Http::new(client.clone(), endpoint)),
                 };
                 Stage {
-                    name: entry.name.clone(),
+                    name: entry.name.trim().to_string(),
                     applies_to: entry.applies_to.clone(),
                     required: entry.required,
                     egress: entry.egress,
@@ -532,6 +559,10 @@ mod tests {
                 "blank name",
                 entry(" ", Kind::Kingfisher, &[Destination::Serve], true),
             ),
+            (
+                "name with a control character",
+                entry("bad\nname", Kind::Kingfisher, &[Destination::Serve], true),
+            ),
             ("duplicate name", serve.clone()),
             ("no destination", entry("x", Kind::Kingfisher, &[], true)),
             (
@@ -539,6 +570,20 @@ mod tests {
                 ScrubberSettings {
                     endpoint: None,
                     ..entry("x", Kind::Http, &[Destination::Egress], true)
+                },
+            ),
+            (
+                "endpoint that is not a URL",
+                ScrubberSettings {
+                    endpoint: Some("not a url".to_string()),
+                    ..entry("x", Kind::Http, &[Destination::Egress], true)
+                },
+            ),
+            (
+                "endpoint whose scheme is not http",
+                ScrubberSettings {
+                    endpoint: Some("localhost:3000".to_string()),
+                    ..entry("x", Kind::Presidio, &[Destination::Egress], true)
                 },
             ),
             (
@@ -555,6 +600,23 @@ mod tests {
             let error = settings.validate().unwrap_err();
             assert!(matches!(error, Error::Config { .. }), "{case}: {error:?}");
         }
+    }
+
+    #[test]
+    fn a_url_endpoint_is_accepted_and_names_are_stamped_trimmed() {
+        let settings = Settings {
+            pipeline: vec![
+                entry(" secrets ", Kind::Kingfisher, &[Destination::Serve], true),
+                ScrubberSettings {
+                    endpoint: Some(" http://127.0.0.1:9 ".to_string()),
+                    ..entry("pii", Kind::Http, &[Destination::Egress], false)
+                },
+            ],
+        };
+        settings.validate().unwrap();
+        let pipeline = Pipeline::from_settings(&settings).unwrap();
+        let names: Vec<&str> = pipeline.stages.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["secrets", "pii"]);
     }
 
     #[test]
