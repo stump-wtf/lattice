@@ -19,6 +19,7 @@
 # @joestump-agent 12/26/2026 - Added with the scaffold.
 # @joestump 12/26/2026 - Added the image job.
 # @joestump-agent 01/01/2027 - Added the docs and pages jobs.
+# @review-agent 01/02/2027 - Gated the pages job on lint, test, verify and gitleaks, like image.
 name: ci
 
 on:
@@ -186,9 +187,13 @@ jobs:
       publish: "false"
       build_cmd: npm run typecheck && npm run build
 
+  # Publishes, so it waits on the same gate as the image job: a red gitleaks
+  # or test on main must not put a site live. Without `needs` the job ran
+  # in parallel and published whatever the tree held.
   pages:
     name: pages
     if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}
+    needs: [lint, test, verify, gitleaks]
     uses: https://gitea.stump.rocks/stump.wtf/ci/.gitea/workflows/static-site.yaml@main
     with:
       working_directory: docs-site
