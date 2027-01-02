@@ -1,0 +1,15 @@
+title = "lattice"
+
+[extend]
+useDefault = true
+
+# The recorded harness export fixture carries synthetic SENTINEL-* values
+# (see crates/lattice-shell/tests/fixtures/claude_code_export.json) that
+# exist precisely to prove the scrubbers strip headers. They are not real
+# credentials; the generic-api-key rule fires on them otherwise.
+[[allowlists]]
+description = "Synthetic SENTINEL-* values in test fixtures"
+regexTarget = "line"
+regexes = [
+  '''SENTINEL-[A-Z0-9-]+''',
+]
