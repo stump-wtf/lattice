@@ -103,9 +103,10 @@ scrubbers in order (ADR-0010). A scrubber returns findings or `unavailable`,
 never text; the core takes the union, plans the one redaction and decides
 servable. A pipeline with no required scrubber for `serve` is refused;
 `check-config` lists `egress = "hosted"` scrubbers in a TOML comment. The
-`kingfisher` adapter links Vectorscan, a native C++ library: the image
-builds it from source, and its rule set takes seconds to compile on first
-use.
+`kingfisher` adapter links Vectorscan, a native C++ library: its build
+script downloads a checksum-pinned prebuilt with curl (the image installs
+curl and g++), and its rule set takes seconds to compile on first use. A
+hosted scrubber after one that did not answer is not called.
 
 ## Tests
 
