@@ -761,6 +761,107 @@ async fn no_read_search_write_or_merge_crosses_a_namespace() {
     assert_eq!(leaked[0][0], "0");
 }
 
+/// Two stores over one database (the HTTP and MCP surfaces will each hold
+/// one) keep separate graph caches, so only the registry stands between two
+/// new namespaces and the same graph number. Before the registry refused a
+/// taken number, eight threads registering at once put eight namespaces on
+/// graph 2, where each read the others' memories.
+#[test]
+fn stores_registering_at_once_never_share_a_graph() {
+    let backing = Store::open(None).unwrap();
+    let threads: Vec<_> = (0..8)
+        .map(|thread| {
+            let backing = backing.clone();
+            std::thread::spawn(move || {
+                let store = MemoryStore::new(backing).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                runtime.block_on(async {
+                    let mut saved = Vec::new();
+                    for index in 0..4 {
+                        let namespace = ns(&format!("t{thread}-{index}"));
+                        let id = store
+                            .save(&Fake::default(), &namespace, &memory("hello", vec![]))
+                            .await
+                            .unwrap();
+                        saved.push((namespace, id));
+                    }
+                    saved
+                })
+            })
+        })
+        .collect();
+    let saved: Vec<(Namespace, String)> = threads
+        .into_iter()
+        .flat_map(|thread| thread.join().unwrap())
+        .collect();
+
+    let shared = backing
+        .query("MATCH (n:Namespace) WITH n.graph AS graph, count(n) AS names WHERE names > 1 RETURN graph")
+        .unwrap();
+    assert!(
+        shared.is_empty(),
+        "graphs holding two namespaces: {shared:?}"
+    );
+    let store = MemoryStore::new(backing).unwrap();
+    for (namespace, id) in &saved {
+        let found = store
+            .search(&Fake::default(), namespace, &Query::new("hello"))
+            .await_blocking();
+        assert_eq!(ids(&found), vec![id.as_str()], "{namespace}");
+    }
+}
+
+/// `search` from a plain test: a current-thread runtime for one call.
+trait Blocking {
+    type Output;
+    fn await_blocking(self) -> Self::Output;
+}
+
+impl<F: std::future::Future<Output = Result<Vec<lattice_shell::memory::Hit>, MemoryError>>> Blocking
+    for F
+{
+    type Output = Vec<lattice_shell::memory::Hit>;
+    fn await_blocking(self) -> Self::Output {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(self)
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_namespace_registered_on_the_trace_graph_is_refused_before_it_is_touched() {
+    let backing = Store::open(None).unwrap();
+    let store = MemoryStore::new(backing.clone()).unwrap();
+    backing
+        .query("CREATE (:Namespace {name: 'bent', graph: 1})")
+        .unwrap();
+    let refused = store
+        .save(&Fake::default(), &ns("bent"), &memory("hello", vec![]))
+        .await;
+    assert!(
+        matches!(refused, Err(MemoryError::Invalid(_))),
+        "{refused:?}"
+    );
+    assert!(matches!(
+        store.get(&ns("bent"), "any"),
+        Err(MemoryError::Invalid(_))
+    ));
+    let memories = backing.query("MATCH (m:Memory) RETURN count(m)").unwrap();
+    assert_eq!(
+        memories[0][0], "0",
+        "nothing was written to the trace graph"
+    );
+    // The memory schema was not applied to the trace graph either: its
+    // uniqueness constraint would refuse the second of these.
+    backing
+        .query("CREATE (:Memory {memory_id: 'twin'}), (:Memory {memory_id: 'twin'})")
+        .expect("the trace graph has no memory schema");
+}
+
 fn temp_dir(name: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("lattice-memory-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

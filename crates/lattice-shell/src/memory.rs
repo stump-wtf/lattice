@@ -47,6 +47,10 @@
 //!
 //! @joestump 01/01/2027 - Added with issue #42: schema, writes,
 //!   supersession and search. No HTTP or MCP surface yet.
+//! @joestump 01/01/2027 - Review of #49: namespace registration is one
+//!   transaction with a unique graph number, so two stores over one database
+//!   cannot hand two namespaces one graph; a registry entry on the trace
+//!   graph is refused before the memory schema is applied there.
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -68,9 +72,17 @@ CREATE FULLTEXT INDEX memory_text IF NOT EXISTS FOR (m:Memory) ON EACH [m.text];
 CREATE VECTOR INDEX entity_embedding IF NOT EXISTS FOR (e:Entity) ON e.embedding;
 ";
 
-/// The registry's constraint, in the trace graph: one graph per name.
-const REGISTRY: &str =
-    "CREATE CONSTRAINT namespace_identity IF NOT EXISTS FOR (n:Namespace) REQUIRE n.name IS UNIQUE";
+/// The registry's constraints, in the trace graph: one graph per name, and
+/// one name per graph. The second is what stops two stores over one
+/// database, each allocating the next number, from handing two namespaces
+/// the same graph: the later commit is refused and retried.
+const REGISTRY: [&str; 2] = [
+    "CREATE CONSTRAINT namespace_identity IF NOT EXISTS FOR (n:Namespace) REQUIRE n.name IS UNIQUE",
+    "CREATE CONSTRAINT namespace_graph IF NOT EXISTS FOR (n:Namespace) REQUIRE n.graph IS UNIQUE",
+];
+
+/// How many times a registration refused by a concurrent one is retried.
+const REGISTER_ATTEMPTS: usize = 16;
 
 /// The trace graph's number. Namespace graphs are numbered after it.
 const TRACE_GRAPH: u32 = 1;
@@ -380,7 +392,10 @@ struct Graph {
 impl MemoryStore {
     /// The memory store over `store`. Applies the registry's constraint.
     pub fn new(store: Store) -> Result<Self, MemoryError> {
-        store.session()?.run(REGISTRY, ())?.summary();
+        let mut session = store.session()?;
+        for constraint in REGISTRY {
+            session.run(constraint, ())?.summary();
+        }
         Ok(Self {
             store,
             graphs: Arc::default(),
@@ -403,6 +418,7 @@ impl MemoryStore {
                 let Some(number) = self.register(namespace, create)? else {
                     return Ok(None);
                 };
+                trace_graph_refused(namespace, number)?;
                 let mut session = self.store.session_on(number)?;
                 for statement in SCHEMA.split(';').map(str::trim).filter(|s| !s.is_empty()) {
                     session.run(statement, ())?.summary();
@@ -411,11 +427,7 @@ impl MemoryStore {
                 number
             }
         };
-        if number <= TRACE_GRAPH {
-            return Err(MemoryError::Invalid(format!(
-                "namespace {namespace} is registered on the trace graph"
-            )));
-        }
+        trace_graph_refused(namespace, number)?;
         Ok(Some(Graph {
             namespace: namespace.clone(),
             session: self.store.session_on(number)?,
@@ -423,34 +435,33 @@ impl MemoryStore {
     }
 
     /// The registry's graph number for `namespace`, allocating the next one
-    /// when `create`. Called with the graph cache locked, so two callers
-    /// cannot allocate at once.
+    /// when `create`. Called with this store's graph cache locked; another
+    /// store over the same database has its own, so the allocation is one
+    /// transaction, and a commit that loses to a concurrent one, or that the
+    /// registry's constraints refuse because its number or name is taken,
+    /// sends this round back to read again.
     fn register(&self, namespace: &Namespace, create: bool) -> Result<Option<u32>, MemoryError> {
         let mut session = self.store.session()?;
         let name = [("name", Param::from(namespace.as_str()))];
-        if let Some(number) = first_int(
-            &mut session,
-            "MATCH (n:Namespace {name: $name}) RETURN n.graph",
-            name.clone(),
-        )? {
-            return graph_number(number).map(Some);
+        let mut refused = None;
+        for _ in 0..REGISTER_ATTEMPTS {
+            if let Some(number) = first_int(
+                &mut session,
+                "MATCH (n:Namespace {name: $name}) RETURN n.graph",
+                name.clone(),
+            )? {
+                return graph_number(number).map(Some);
+            }
+            if !create {
+                return Ok(None);
+            }
+            match allocate(&mut session, namespace) {
+                Ok(number) => return Ok(Some(number)),
+                Err(MemoryError::Database(error)) => refused = Some(error),
+                Err(other) => return Err(other),
+            }
         }
-        if !create {
-            return Ok(None);
-        }
-        let highest = first_int(&mut session, "MATCH (n:Namespace) RETURN max(n.graph)", ())?
-            .unwrap_or(i64::from(TRACE_GRAPH));
-        let next = graph_number(highest.max(i64::from(TRACE_GRAPH)).saturating_add(1))?;
-        session
-            .run(
-                "CREATE (:Namespace {name: $name, graph: $graph, created_at: datetime()})",
-                [
-                    ("name", Param::from(namespace.as_str())),
-                    ("graph", Param::from(next)),
-                ],
-            )?
-            .summary();
-        Ok(Some(next))
+        Err(refused.map_or_else(|| missing_graph(namespace), MemoryError::Database))
     }
 
     /// Holds off other writers: an entity is looked up and then created in
@@ -1176,6 +1187,38 @@ fn missing_vector() -> MemoryError {
 
 fn missing_graph(namespace: &Namespace) -> MemoryError {
     MemoryError::Invalid(format!("namespace {namespace} could not be opened"))
+}
+
+/// Registers `namespace` on the next free graph, in one transaction.
+fn allocate(session: &mut Session, namespace: &Namespace) -> Result<u32, MemoryError> {
+    let mut tx = session.begin()?;
+    let mut highest = None;
+    for row in tx.run("MATCH (n:Namespace) RETURN max(n.graph)", ())? {
+        highest = highest.or(row?.int(0));
+    }
+    let highest = highest.unwrap_or(i64::from(TRACE_GRAPH));
+    let next = graph_number(highest.max(i64::from(TRACE_GRAPH)).saturating_add(1))?;
+    tx.run(
+        "CREATE (:Namespace {name: $name, graph: $graph, created_at: datetime()})",
+        [
+            ("name", Param::from(namespace.as_str())),
+            ("graph", Param::from(next)),
+        ],
+    )?
+    .summary();
+    tx.commit()?;
+    Ok(next)
+}
+
+/// Refuses a registry entry pointing at the trace graph or below it, before
+/// anything is migrated or run there.
+fn trace_graph_refused(namespace: &Namespace, number: u32) -> Result<(), MemoryError> {
+    if number <= TRACE_GRAPH {
+        return Err(MemoryError::Invalid(format!(
+            "namespace {namespace} is registered on the trace graph"
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
