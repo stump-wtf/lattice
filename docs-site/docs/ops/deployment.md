@@ -68,7 +68,7 @@ read runs back over HTTP:
 | Credential | Setting | Environment variable | Opens |
 |---|---|---|---|
 | Writer tokens | `auth.writer_tokens`, a list of `{name, value}` | `LATTICE_AUTH__WRITER_TOKENS`, a JSON array | `POST /v1/traces` |
-| Reader token | `auth.reader_token` | `LATTICE_AUTH__READER_TOKEN` | `GET /v1/runs`, `GET /v1/runs/{trace}`, `GET /v1/runs/{trace}/similar` |
+| Reader token | `auth.reader_token` | `LATTICE_AUTH__READER_TOKEN` | `GET /v1/runs`, `GET /v1/runs/{trace}`, `GET /v1/runs/{trace}/similar`, `GET /v1/runs/{trace}/spans` |
 
 Rules that are checked at startup:
 

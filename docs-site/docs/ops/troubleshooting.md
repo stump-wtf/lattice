@@ -57,7 +57,7 @@ routing and before the body is read, so a 401 says nothing about the body.
 - The server was restarted with a different token list. Tokens are read once
   at startup; changing them means a restart.
 
-**On `GET /v1/runs`, `GET /v1/runs/{trace}` and `/similar`:**
+**On `GET /v1/runs`, `GET /v1/runs/{trace}`, `/similar` and `/spans`:**
 
 - No `auth.reader_token` is configured. The read routes are then closed to
   everyone.
@@ -109,8 +109,8 @@ and 1..100 on `similar`.
 ### 404 Not Found
 
 - The path does not exist, and the request carried a valid writer token.
-- `GET /v1/runs/{trace}` or `/similar` for a trace the graph holds no run
-  for. The id is the trace id as 32 lowercase hex characters.
+- `GET /v1/runs/{trace}`, `/similar` or `/spans` for a trace the graph holds
+  no run for. The id is the trace id as 32 lowercase hex characters.
 - `/similar` for a run that has no vector yet. See
   [similar errors](#similar-errors).
 

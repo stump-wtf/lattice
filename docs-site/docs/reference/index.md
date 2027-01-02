@@ -27,7 +27,7 @@ two disagree, these pages follow the code and cite it.
 | Environment prefix | `LATTICE_`, with nested keys joined by `__` (`LATTICE_DB__PATH`) |
 | Config file | `--config <FILE>` or `LATTICE_CONFIG` |
 | Write route | `POST /v1/traces`, which takes a writer token |
-| Read routes | `GET /v1/runs`, `GET /v1/runs/{trace}` and `GET /v1/runs/{trace}/similar`, which take the reader token |
+| Read routes | `GET /v1/runs`, `GET /v1/runs/{trace}`, `GET /v1/runs/{trace}/similar` and `GET /v1/runs/{trace}/spans`, which take the reader token |
 | Public route | `GET /healthz` |
 | Error shape | `{"error": {"code", "message", "violations"}}` |
 | Logs | JSON lines on stderr, filtered by `RUST_LOG` (default `info`) |

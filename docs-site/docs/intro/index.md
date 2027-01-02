@@ -77,7 +77,7 @@ flowchart LR
 | Runs rebuilt by `trace_id`, with model, harness, tokens, duration and error type folded from their spans | [Concepts](./concepts.md) |
 | Outcome markers, and `lattice hook` / `lattice outcome` to produce them for Claude Code sessions | [Connecting agents](./connecting-agents.md#the-claude-code-run-outcome-hook) |
 | A message-content policy, `keep` or `strip`, with credential-like attributes always emptied | [Run attributes](/docs/reference/run-attributes#message-content-policy) |
-| Read routes (`GET /v1/runs`, `GET /v1/runs/{trace}`, `.../similar`) behind a separate reader token | [HTTP API](/docs/reference/http-api) |
+| Read routes (`GET /v1/runs`, `GET /v1/runs/{trace}`, `.../similar`, `.../spans`) behind a separate reader token | [HTTP API](/docs/reference/http-api) |
 | Optional embeddings through any OpenAI-shaped `/embeddings` endpoint, and hybrid similar-run search | [Configuration](/docs/reference/configuration#embedding) |
 | A `no_std` decision core whose outcome, evaluation and promotion rules are proved with Verus | [ADR-0003](/decisions/ADR-0003-pure-core-verified-with-verus) |
 

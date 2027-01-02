@@ -55,7 +55,8 @@ Amendment section.
 ### The decisions
 
 An ADR records a decision, not a delivery. The first four are built; the rest
-are accepted designs for work that has not landed yet.
+are designs for work that has not landed yet, and ADR-0011 is still a
+proposal rather than an accepted decision.
 
 | ADR | Decision | Built |
 |---|---|---|
@@ -69,6 +70,7 @@ are accepted designs for work that has not landed yet.
 | [ADR-0008](/decisions/ADR-0008-entity-graph-memories-and-files) | Memories as an entity graph, extracted from runs and files | Not yet |
 | [ADR-0009](/decisions/ADR-0009-one-tenant-per-namespace) | One tenant per namespace, and nothing shared | Not yet |
 | [ADR-0010](/decisions/ADR-0010-pluggable-scrubbers) | Scrubbing is a pipeline of pluggable scrubbers | Not yet: the content policy is the fixed `keep`/`strip` rule |
+| [ADR-0011](/decisions/ADR-0011-pluggable-blob-storage) | File bytes go to a pluggable blob store (`object_store` behind a thin trait); Lattice keeps only the index. Extends ADR-0008 | Not yet: there is no `file_ingest` and no `[files.storage]` setting |
 
 The "Built" column reflects the code on `main` when this page was written.
 When a decision lands, its `Governing:` comments appear in the code.

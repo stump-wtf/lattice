@@ -6,7 +6,7 @@ description: Every Lattice HTTP route with its auth, request and response shapes
 
 # HTTP API
 
-`lattice serve` serves five routes on one listener (default
+`lattice serve` serves six routes on one listener (default
 `127.0.0.1:4318`). The router, the auth middleware and the limits are in
 [`crates/lattice-shell/src/http.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/http.rs).
 The error codes are in
@@ -19,6 +19,7 @@ The server speaks HTTP/1.1 only.
 | [`GET /v1/runs`](#get-v1runs) | reader token | List runs, newest first |
 | [`GET /v1/runs/{trace}`](#get-v1runstrace) | reader token | Read one run |
 | [`GET /v1/runs/{trace}/similar`](#get-v1runstracesimilar) | reader token | Find the runs nearest one run |
+| [`GET /v1/runs/{trace}/spans`](#get-v1runstracespans) | reader token | Read one run's spans in start order |
 | [`GET /healthz`](#get-healthz) | none | Liveness and embedding state |
 
 ## Authentication
@@ -223,6 +224,76 @@ curl -sS 'http://127.0.0.1:4318/v1/runs/0102030405060708090a0b0c0d0e0f10/similar
   in the JSON envelope. This is axum's own query rejection. `GET /v1/runs`
   does use the envelope for the same mistake.
 
+## `GET /v1/runs/{trace}/spans`
+
+Reads one run's spans back in start order, earliest first, so a client can
+walk the trace the graph projected from the export. It takes no query
+parameter. `{trace}` is the 32-character hex trace id.
+
+```bash
+curl -sS http://127.0.0.1:4318/v1/runs/0102030405060708090a0b0c0d0e0f10/spans \
+  -H 'Authorization: Bearer <reader-token>'
+```
+
+The body is one object with `spans` and `trace_id`. The example is a
+three-span trace with one span nested inside the next; the keys are in the
+order they arrive:
+
+```json
+{
+  "spans": [
+    {
+      "end_ns": "900",
+      "name": "agent.run",
+      "parent_span_id": "",
+      "span_id": "0102030405060708",
+      "start_ns": "100",
+      "telemetry_error": false,
+      "trace_id": "0102030405060708090a0b0c0d0e0f10"
+    },
+    {
+      "end_ns": "150",
+      "name": "tool.call",
+      "parent_span_id": "0102030405060708",
+      "span_id": "1112131415161718",
+      "start_ns": "110",
+      "telemetry_error": true,
+      "trace_id": "0102030405060708090a0b0c0d0e0f10"
+    },
+    {
+      "end_ns": "140",
+      "name": "tool.inner",
+      "parent_span_id": "1112131415161718",
+      "span_id": "2122232425262728",
+      "start_ns": "120",
+      "telemetry_error": false,
+      "trace_id": "0102030405060708090a0b0c0d0e0f10"
+    }
+  ],
+  "trace_id": "0102030405060708090a0b0c0d0e0f10"
+}
+```
+
+Each element of `spans` has seven keys:
+
+| Key | Type | Meaning |
+|---|---|---|
+| `trace_id` | string | The run's key, the same on every span |
+| `span_id` | string | The span's 16-character hex id |
+| `parent_span_id` | string | The parent span's id, or `""` for the root span |
+| `name` | string | The span name |
+| `start_ns`, `end_ns` | string | Unix nanoseconds as **decimal strings**, exactly as the graph stores them. Parsing them is the client's job |
+| `telemetry_error` | boolean | Whether the span recorded an error: an `Error` status or a non-empty `error.type`. Only ever goes up, like the run's own flag |
+
+[Run attributes](./run-attributes.md#span) defines each property. The other
+stored span properties, such as `ordinal` and the token counts, are not on
+this route.
+
+- An unknown trace is `404` with code `not_found`, like the run read.
+- A run that exists but holds no span yet is `200` with an empty `spans`
+  list: a run can exist before its first span lands, and the empty answer is
+  the true one.
+
 ## `GET /healthz`
 
 Liveness for probes. It needs no token and always answers `200` while the
@@ -266,7 +337,7 @@ Every refusal Lattice produces has one JSON shape:
 | `body_refused` | 400 | the request body was refused | The body could not be read |
 | `bad_request` | 400 | the request parameter was invalid | `GET /v1/runs?limit=` that does not parse |
 | `invalid_evaluation` | 400 | the evaluation was invalid | Reserved for evaluations, which no route accepts yet |
-| `not_found` | 404 | no such route | An unknown path (with a valid writer token), an unknown trace, or a run without a vector on `similar` |
+| `not_found` | 404 | no such route | An unknown path (with a valid writer token), an unknown trace on `GET /v1/runs/{trace}`, `similar` or `spans`, or a run without a vector on `similar` |
 | `body_too_large` | 413 | the request body was too large | Body over 8 MiB |
 | `unsupported_media_type` | 415 | the content type was not supported | `Content-Type` other than `application/json` or `application/x-protobuf` on `/v1/traces` |
 | `config` | 500 | invalid configuration | A configuration failure surfaced in a request |
