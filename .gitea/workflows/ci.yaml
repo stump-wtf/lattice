@@ -11,8 +11,14 @@
 # The image job builds and scans on every pull request, and publishes from
 # main only, after every other job passed.
 #
+# The docs jobs build docs-site/ through the shared static-site workflow:
+# `docs` on every pull request, never publishing, and `pages` on a push to
+# main, publishing to Gitea Pages. GitHub Pages is published by the mirror's
+# .github/workflows/deploy-docs.yml.
+#
 # @joestump-agent 12/26/2026 - Added with the scaffold.
 # @joestump 12/26/2026 - Added the image job.
+# @joestump-agent 01/01/2027 - Added the docs and pages jobs.
 name: ci
 
 on:
@@ -163,3 +169,30 @@ jobs:
       - name: Remove the scan image
         if: always()
         run: docker image rm "${SCAN}" >/dev/null 2>&1 || true
+
+  # The event gates live here, in the caller: inside a workflow_call callee
+  # this runner reports the event as `workflow_call`, not the caller's.
+  # `publish` is a hardcoded string, never computed, so a pull request is not
+  # one mangled expression away from overwriting the live site. Typecheck
+  # runs before the build because `docusaurus build` strips TypeScript types
+  # without checking them.
+  docs:
+    name: docs
+    if: ${{ gitea.event_name == 'pull_request' }}
+    uses: https://gitea.stump.rocks/stump.wtf/ci/.gitea/workflows/static-site.yaml@main
+    with:
+      working_directory: docs-site
+      source_dir: docs-site/build
+      publish: "false"
+      build_cmd: npm run typecheck && npm run build
+
+  pages:
+    name: pages
+    if: ${{ gitea.event_name == 'push' && gitea.ref == 'refs/heads/main' }}
+    uses: https://gitea.stump.rocks/stump.wtf/ci/.gitea/workflows/static-site.yaml@main
+    with:
+      working_directory: docs-site
+      source_dir: docs-site/build
+      build_cmd: npm run typecheck && npm run build
+      site_url: https://stump-wtf.pages.stump.rocks
+    secrets: inherit

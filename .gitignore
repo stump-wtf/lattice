@@ -5,3 +5,6 @@ proptest-regressions/
 .crush/
 /.claude/worktrees/
 .crush/
+
+# Docs site content generated from docs/ and docs-site/docs/ on every build.
+/docs-generated/
