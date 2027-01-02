@@ -485,8 +485,10 @@ impl Store {
     }
 
     /// Runs a read-only query and returns each row rendered as strings.
-    /// This is for tests and the `query` command; the projection write path
-    /// above uses typed parameters.
+    /// This is for tests, the `query` command, and the run list route, which
+    /// splices only a clamped integer into the text; a query that takes a
+    /// caller's string binds it instead, as `run_for_trace` above does. The
+    /// projection write path above uses typed parameters.
     pub fn query(&self, text: &str) -> Result<Vec<Vec<String>>, EngramError> {
         let mut session = self.database.session()?;
         let mut rows = Vec::new();

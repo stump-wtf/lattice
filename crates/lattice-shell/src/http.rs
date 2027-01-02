@@ -38,8 +38,8 @@
 //!   response, the `ingested` log line and `/healthz` all carry the counts,
 //!   and an empty `search_text` no longer goes out as an empty input.
 //!
-//! @joestump 1/1/2027 - Added with issue #28: `GET /v1/runs?limit=N` lists
-//!   runs newest first, so a read-only UI can enumerate them without a
+//! @joestump 1/1/2027 - Added on top of issue #24: `GET /v1/runs?limit=N`
+//!   lists runs newest first, so a read-only UI can enumerate them without a
 //!   trace id. The route was reserved by `is_read_route` but unregistered.
 use std::pin::Pin;
 use std::sync::Arc;
