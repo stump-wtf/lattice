@@ -351,6 +351,11 @@ and `lattice embed` retry runs left without a vector.
 model = "/opt/lattice/granite-embedding-small-english-r2"
 ```
 
+@joestump 01/01/2027 - Issue #31 finding, for the record: Engram 0.3.2
+  ships `Options::durable`, a directory with a write-ahead log truncated
+  by `Store::checkpoint_wal`. A durable `db.path` is therefore possible
+  without waiting on Engram; this PR keeps the existing store options.
+
 ## Verification
 
 The core is proved, not just tested. Three gates make green mean proved:
