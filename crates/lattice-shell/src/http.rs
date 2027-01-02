@@ -41,6 +41,14 @@
 //! @joestump 1/1/2027 - Added on top of issue #24: `GET /v1/runs?limit=N`
 //!   lists runs newest first, so a read-only UI can enumerate them without a
 //!   trace id. The route was reserved by `is_read_route` but unregistered.
+//!
+//! @review-agent 01/02/2027 - Review of #46 (issue #31): the embedding pass
+//!   asks Engram in-process, `SET r.embedding = ai.text.embed(r.search_text,
+//!   '<embedder>')` through the embedder the store was opened with, instead
+//!   of calling an endpoint. No breaker, client timeout or probe remains; a
+//!   run whose statement fails is kept vectorless and counted, as in #25.
+//!   The pass is synchronous end to end, `embed_runs` and `sweep` both, and
+//!   `--all` still honours the hash guard: #50 and #51.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;

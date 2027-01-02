@@ -290,18 +290,18 @@ Layered, each layer overriding the one before:
 3. Environment variables: `LATTICE_LISTEN`,
    `LATTICE_DB__PATH`, `LATTICE_EVAL__OUTCOME_ATTRIBUTE`,
    `LATTICE_EVAL__RUN_ATTRIBUTE`, `LATTICE_EVAL__AGENT_ATTRIBUTE`,
-   `LATTICE_EMBEDDING__ENDPOINT`, `LATTICE_EMBEDDING__MODEL`,
-   `LATTICE_EMBEDDING__API_KEY`, `LATTICE_EMBEDDING__TIMEOUT_SECONDS`,
-   `LATTICE_AUTH__WRITER_TOKENS`, `LATTICE_AUTH__READER_TOKEN`,
+   `LATTICE_EMBEDDING__MODEL`, `LATTICE_AUTH__WRITER_TOKENS`,
+   `LATTICE_AUTH__READER_TOKEN`,
    `LATTICE_OTEL__MESSAGE_CONTENT`,
    `LATTICE_HOOK__ENDPOINT`, `LATTICE_HOOK__TOKEN`, `LATTICE_HOOK__AGENT`,
    `LATTICE_HOOK__TIMEOUT_SECONDS`.
 4. Flags.
 
-Unknown settings are rejected. An empty variable is unset. Print the
-resolved configuration with `lattice check-config`; it prints the
-embedding key, every writer token value, the reader token value and the hook
-token as `"***"`, never as itself.
+Unknown settings are rejected, so the endpoint, key and timeout variables
+an earlier lattice read are refused now. An empty variable is unset. Print
+the resolved configuration with `lattice check-config`; it prints every
+writer token value, the reader token value and the hook token as `"***"`,
+never as itself.
 `LATTICE_AUTH__WRITER_TOKENS` is a JSON array of `{"name":...,"value":...}`
 objects and overrides the file's `auth.writer_tokens` list.
 
@@ -310,6 +310,10 @@ objects and overrides the file's `auth.writer_tokens` list.
 @joestump 12/28/2026 - Added with issue #6.
 @joestump 01/01/2027 - Issue #31: the endpoint, its breaker and its startup
   probe are gone. Engram 0.3.2 embeds in-process, through `ai.text.embed`.
+@review-agent 01/02/2027 - Review of #46: the hash embedder and a granite
+  model are separate spaces, so the swap advice below now says to choose
+  before the first export, and the environment list drops the three
+  variables #31 removed.
 
 Vectors come from Engram itself, in-process: the engine's
 `ai.text.embed` writes the vector while the statement runs, so no endpoint
@@ -320,9 +324,20 @@ is called, none can be down, and every run is embedded by default.
 | `embedding.model` | unset | Directory of a built-in Engram model (the granite models `engram-server embed-model show` lists). Unset means the in-process hash embedder |
 
 Unset `model` uses the hash embedder Engram ships: deterministic, 384
-dimensions, no network and no download — the same shape as the granite
-models, so a directory swapped in later keeps the index usable. With a
-directory set, `ai.text.embed` runs on that model instead.
+dimensions, no network and no download. With a directory set,
+`ai.text.embed` runs on that model instead.
+
+Choose the embedder before the first export. The hash embedder's vectors
+and a granite model's are both 384 numbers, but each lives in its own
+space, and a `similar` search ranks vectors of another space in an order
+that means nothing: `run_embedding` declares no `engram.space` and takes
+its query vector from a stored run, so nothing refuses the mix. Switching
+on an existing database does not repair it either: the hash guard (#25)
+skips every run that already carries a vector, the startup sweep and
+`lattice embed --all` alike, so the old vectors stay and the new ones join
+them. A database embedded by another embedder, including one an earlier
+lattice embedded through LiteLLM, is rebuilt instead: a fresh data
+directory and a re-export (ADR-0001).
 
 Ingest embeds every run of each export (#7): the run's `search_text`,
 which is its harness, model, span names and error type joined, never its

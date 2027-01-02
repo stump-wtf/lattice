@@ -403,7 +403,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 }
 
 /// Describes a parse failure without the source line it points at, which may
-/// hold a secret such as `embedding.api_key`.
+/// hold a secret such as `auth.reader_token`.
 fn parse_message(text: &str, error: &toml::de::Error) -> String {
     let message = without_value(error.message());
     match error.span() {

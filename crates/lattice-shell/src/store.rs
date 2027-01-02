@@ -54,8 +54,9 @@ use lattice_decision_core::outcome::TaskResult;
 /// idempotent (`IF NOT EXISTS`), so a restart on an existing directory is
 /// safe. `Run` is keyed on its trace, so a re-exported trace merges into the
 /// one run rather than making a second one. The vector index covers the
-/// embedding `embed_and_store` writes; the fulltext index scores BM25 by
-/// default and covers the error type beside the run's folded text.
+/// embedding `ai.text.embed` writes on each run (`http::embed_runs`); the
+/// fulltext index scores BM25 by default and covers the error type beside
+/// the run's folded text.
 pub const SCHEMA: &str = "
 CREATE CONSTRAINT span_identity IF NOT EXISTS FOR (s:Span) REQUIRE (s.trace_id, s.span_id) IS UNIQUE;
 CREATE CONSTRAINT run_identity IF NOT EXISTS FOR (r:Run) REQUIRE r.trace_id IS UNIQUE;
@@ -129,9 +130,9 @@ impl Store {
     }
 
     /// A session for the caller that drives it. Engram's session hands work
-    /// to the engine threads and blocks the caller for the reply, so the
-    /// receiver drives one on a blocking task; `embed_and_store` drives one
-    /// across its awaits.
+    /// to the engine threads and blocks the caller for the reply, so a
+    /// caller that drives one across many statements belongs on a blocking
+    /// task, as the receiver's projection is.
     pub fn session(&self) -> Result<engram::Session, EngramError> {
         self.database.session()
     }
