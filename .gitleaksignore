@@ -1,0 +1,6 @@
+# False positive from the in-flight `test/recorded-harness-export` branch
+# (ticket #33): gitleaks' fetch-depth:0 checkout pulls every branch tip, so
+# its recorded Claude Code export fixture is scanned here too. The flagged
+# value is a SENTINEL placeholder the fixture asserts is stripped, not a
+# key. Drop this entry if that branch renames the sentinel.
+eebce1462130de5060ec7ecf06dbebdd2933eea7:crates/lattice-shell/tests/fixtures/claude_code_export.json:generic-api-key:79
