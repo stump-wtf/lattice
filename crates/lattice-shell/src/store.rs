@@ -44,6 +44,8 @@
 //!   a session into the runs already carrying that session as their run id,
 //!   so Claude Code's own spans land beside the hook's marker in one run.
 //!   Writers that send no session id are ingested unchanged.
+//! @joestump 01/01/2027 - Issue #42: `session_on` opens another graph of the
+//!   same database, for the memory store's one graph per namespace.
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -113,6 +115,14 @@ impl Store {
     /// across its awaits.
     pub fn session(&self) -> Result<engram::Session, EngramError> {
         self.database.session()
+    }
+
+    /// A session on graph `(1, graph)` of the same database, for the memory
+    /// store's one graph per namespace (ADR-0009). Graph 1 is the trace
+    /// graph `session` opens; another is created empty the first time it
+    /// is asked for.
+    pub fn session_on(&self, graph: u32) -> Result<engram::Session, EngramError> {
+        self.database.session_on(1, graph)
     }
 
     /// Writes one trace's projection. A span already present is left as it
