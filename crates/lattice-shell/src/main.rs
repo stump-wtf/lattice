@@ -37,6 +37,8 @@
 //!   graph holds without a vector once at startup — the retry for a run whose
 //!   embedding failed — and `lattice embed` runs that sweep on demand, with
 //!   `--all` re-embedding every run.
+//! @joestump 01/01/2027 - Added with issue #41: `check-config` ends with a
+//!   TOML comment naming every role whose `egress` is `hosted`.
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -181,7 +183,12 @@ async fn main() -> ExitCode {
     };
     match cli.command {
         Command::CheckConfig { quiet } => match toml::to_string_pretty(&config) {
-            Ok(text) => {
+            Ok(mut text) => {
+                // Governing: ADR-0006 "check-config prints which roles send content off the fleet"
+                if let Some(note) = config.models.hosted_note() {
+                    text.push('\n');
+                    text.push_str(&note);
+                }
                 if !quiet && let Err(error) = emit(&text) {
                     return pipe(error);
                 }

@@ -23,6 +23,9 @@
 //! @review-agent 01/01/2027 - Review of #28: added `hook.timeout_seconds`,
 //!   bounded like `embedding.timeout_seconds`, because the hook posted with no
 //!   bound at all while an agent session waited on it.
+//! @joestump 01/01/2027 - Added `models` (issue #41): `[models.<role>]`, read
+//!   and checked in `crate::models`. `[models.embedding]` is copied into
+//!   `embedding`, which stays the setting the embedding client reads.
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -49,6 +52,8 @@ pub struct Config {
     pub otel: Otel,
     /// Who may write traces.
     pub auth: Auth,
+    /// A model per role (ADR-0006), as `[models.<role>]`.
+    pub models: crate::models::Models,
 }
 
 /// Named bearer tokens for the trace receiver. An empty list is valid on a
@@ -255,6 +260,7 @@ impl Default for Config {
             embedding: Embedding::default(),
             otel: Otel::default(),
             auth: Auth::default(),
+            models: crate::models::Models::default(),
         }
     }
 }
@@ -350,6 +356,8 @@ impl Config {
         if let Some(value) = pick(&env, "AUTH__READER_TOKEN")? {
             config.auth.reader_token = Some(value);
         }
+        config.models.resolve(&env)?;
+        crate::models::alias_embedding(&config.models, &mut config.embedding)?;
         config.validate()?;
         Ok(config)
     }

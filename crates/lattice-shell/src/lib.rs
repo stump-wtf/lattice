@@ -9,6 +9,8 @@
 //! @joestump 01/01/2027 - Added the run-outcome hook with issue #26: the
 //!   first producer of the task outcome marker, from Claude Code's Stop and
 //!   SessionEnd events.
+//! @joestump 01/01/2027 - Added `models` with issue #41: a model per role
+//!   (ADR-0006), with a client per kind.
 pub mod config;
 pub mod embedding;
 pub mod engram;
@@ -16,5 +18,6 @@ pub mod error;
 pub mod eval;
 pub mod hook;
 pub mod http;
+pub mod models;
 pub mod otel;
 pub mod store;

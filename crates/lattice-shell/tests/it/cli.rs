@@ -154,6 +154,49 @@ fn check_config_hides_every_writer_token() {
 }
 
 #[test]
+fn check_config_lists_the_roles_whose_content_leaves_the_fleet() {
+    let out = lattice(&["check-config"])
+        .env("LATTICE_MODELS__SECURITY__KIND", "typed-decision")
+        .env(
+            "LATTICE_MODELS__SECURITY__ENDPOINT",
+            "https://api.example/v1",
+        )
+        .env("LATTICE_MODELS__SECURITY__MODEL", "jev")
+        .env("LATTICE_MODELS__SECURITY__EGRESS", "hosted")
+        .env("LATTICE_MODELS__SECURITY__API_KEY", "raw-hosted-key")
+        .env("LATTICE_MODELS__SCRUB__KIND", "guard")
+        .env("LATTICE_MODELS__SCRUB__ENDPOINT", "http://litellm:4000/v1")
+        .env("LATTICE_MODELS__SCRUB__MODEL", "shieldstral")
+        .env("LATTICE_MODELS__SCRUB__EGRESS", "local")
+        .output()
+        .unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("raw-hosted-key"), "{stdout}");
+    let note = stdout
+        .lines()
+        .find(|line| line.starts_with('#') && line.contains("egress = \"hosted\""))
+        .unwrap_or_else(|| panic!("no hosted list: {stdout}"));
+    assert!(note.contains("security"), "{note}");
+    assert!(!note.contains("scrub"), "{note}");
+    let parsed: toml::Value =
+        toml::from_str(&stdout).unwrap_or_else(|e| panic!("not TOML: {e}: {stdout}"));
+    assert_eq!(parsed["models"]["scrub"]["egress"].as_str(), Some("local"));
+}
+
+#[test]
+fn check_config_lists_no_hosted_roles_when_none_is_hosted() {
+    let out = run(&["check-config"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(!stdout.contains("hosted"), "{stdout}");
+}
+
+#[test]
 fn check_config_accepts_a_non_loopback_listen_without_tokens() {
     let out = lattice(&["check-config"])
         .env("LATTICE_LISTEN", "0.0.0.0:4318")
