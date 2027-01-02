@@ -8,6 +8,11 @@
 //!   the embedding wiring. The schema carries them, a restart keeps them, a
 //!   search after writes finds the run, a scripted endpoint stores vectors
 //!   and a dead one keeps the run.
+//!
+//! @joestump 01/01/2027 - Added with issue #27: a recorded Claude Code
+//!   export checked in under `tests/fixtures`, posted over a real socket
+//!   under `strip`, with the Run's facts, the absent sentinels and the
+//!   hybrid score all asserted.
 use axum::http::StatusCode;
 use lattice_shell::config::Config;
 use lattice_shell::otel::{self, Trace};
@@ -1417,4 +1422,206 @@ async fn the_health_route_counts_the_runs_waiting_for_a_vector() {
     assert_eq!(health["status"], "ok", "{health}");
     assert_eq!(health["vectorless_runs"], 1, "{health}");
     assert_eq!(health["embedding"]["configured"], true, "{health}");
+}
+
+/// The recorded Claude Code export, checked in under `tests/fixtures`:
+/// synthetic but shaped like what Claude Code's OTel instrumentation sends,
+/// with unique sentinel strings standing in for content and secrets. Every
+/// value is unique to its key, so absence can be asserted by value.
+const RECORDED_CLAUDE_CODE_EXPORT: &str = include_str!("../fixtures/claude_code_export.json");
+
+#[test]
+fn the_recorded_claude_code_export_is_stripped_key_by_key() {
+    use lattice_shell::config::MessageContent;
+    let decoded = otel::decode_with_policy(
+        RECORDED_CLAUDE_CODE_EXPORT.as_bytes(),
+        MessageContent::Strip,
+    )
+    .unwrap();
+    assert_eq!(decoded.spans.len(), 4);
+    for span in &decoded.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if otel::is_content_key(&entry.key) {
+                assert!(
+                    entry.value.is_none(),
+                    "{} kept a value under strip",
+                    entry.key
+                );
+            }
+        }
+    }
+    // The keys Claude Code actually carries are governed: the system
+    // instructions, the indexed prompt, the tool-call arguments, the HTTP
+    // headers on both sides, and the statement.
+    for key in [
+        "gen_ai.system_instructions",
+        "gen_ai.prompt",
+        "gen_ai.prompt.0.content",
+        "gen_ai.completion",
+        "tool.input",
+        "tool_input",
+        "input.value",
+        "user_prompt",
+        "new_context",
+        "response.model_output",
+    ] {
+        assert!(
+            otel::is_message_content_key(key),
+            "{key} is message content"
+        );
+    }
+    for key in [
+        "headers",
+        "authorization",
+        "api_key",
+        "api-key",
+        "x-api-key",
+        "http.request.header.x-api-key",
+        "http.response.header.set-cookie",
+        "db.statement",
+    ] {
+        assert!(otel::is_secret_key(key), "{key} is a secret");
+    }
+    // Facts beside the content survive the strip.
+    let facts = [
+        ("gen_ai.request.model", "claude-sonnet-4-5"),
+        ("gen_ai.usage.total_tokens", "1360"),
+        ("error.type", "ToolTimeout"),
+    ];
+    for (key, want) in facts {
+        let entry = decoded
+            .spans
+            .iter()
+            .find_map(|span| {
+                span.attributes
+                    .iter()
+                    .flatten()
+                    .find(|entry| entry.key == key)
+            })
+            .unwrap_or_else(|| panic!("{key} is on no span"));
+        assert_eq!(
+            entry.value.as_ref().unwrap().text().as_deref(),
+            Some(want),
+            "{key}"
+        );
+    }
+    // The same export under keep still empties every secret.
+    let kept =
+        otel::decode_with_policy(RECORDED_CLAUDE_CODE_EXPORT.as_bytes(), MessageContent::Keep)
+            .unwrap();
+    for span in &kept.spans {
+        for entry in span.attributes.iter().flatten().chain(span.resource.iter()) {
+            if otel::is_secret_key(&entry.key) {
+                assert!(
+                    entry.value.is_none(),
+                    "{} kept a secret under keep",
+                    entry.key
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_recorded_claude_code_export_is_ingested_over_a_socket_and_scored() {
+    let (url, seen) = embedding_endpoint().await;
+    let mut config = Config::default();
+    config.auth.writer_tokens = vec![lattice_shell::config::WriterToken {
+        name: super::common::WRITER.to_string(),
+        value: super::common::TOKEN.to_string(),
+    }];
+    config.otel.message_content = lattice_shell::config::MessageContent::Strip;
+    config.embedding.endpoint = Some(url);
+    config.embedding.model = Some("embed-test".to_string());
+    config.embedding.timeout_seconds = 2;
+    let app = lattice_shell::http::App::new(config, Store::open(None).unwrap()).unwrap();
+    let server = super::common::start_with(app.clone()).await;
+    let status = reqwest_free_post(server.addr, RECORDED_CLAUDE_CODE_EXPORT.as_bytes()).await;
+    assert_eq!(status, StatusCode::OK);
+    server.stop().await;
+
+    // The Run describes itself from the recorded spans.
+    let runs = app
+        .store
+        .query(
+            "MATCH (r:Run) RETURN r.trace_id, r.model, r.harness, r.task_outcome, r.run_id, \
+             r.error_type, r.duration_ns, r.span_count, r.span_kinds, \
+             r.tokens_input, r.tokens_output, r.tokens_total, r.search_text, r.writer_name",
+        )
+        .unwrap();
+    assert_eq!(runs.len(), 1);
+    assert_eq!(
+        runs[0],
+        [
+            "feedface0102030405060708090a0b0c",
+            "claude-sonnet-4-5",
+            "claude-code",
+            "success",
+            "run-cc-recorded-001",
+            "ToolTimeout",
+            "182340000",
+            "4",
+            r#"{"client":1,"internal":3}"#,
+            "1042",
+            "318",
+            "1360",
+            "claude-code claude-sonnet-4-5 claude_code.interaction claude_code.llm_request \
+             claude_code.tool claude_code.tool.execution ToolTimeout",
+            "test-writer",
+        ]
+    );
+
+    // Stripped spans carry no content property, and no cell anywhere holds a
+    // sentinel: the values are gone, not just the keys.
+    let absent = app
+        .store
+        .query("MATCH (s:Span) WHERE s.message_content IS NULL RETURN count(s)")
+        .unwrap();
+    assert_eq!(absent, [["4"]], "stripped spans carry no content property");
+    for label in ["Span", "Run"] {
+        let rows = app
+            .store
+            .query(&format!("MATCH (n:{label}) RETURN n"))
+            .unwrap();
+        assert!(!rows.is_empty(), "the {label}s were written");
+        for row in &rows {
+            for cell in row {
+                assert!(
+                    !cell.contains("SENTINEL"),
+                    "{label} carries a sentinel: {cell}"
+                );
+            }
+        }
+    }
+
+    // The scripted endpoint saw the run's text and stored its vector.
+    let seen = seen.lock().await;
+    let request = seen.first().unwrap();
+    let text = request["input"][0].as_str().unwrap();
+    assert!(text.contains("claude-code"), "{text}");
+    assert!(text.contains("claude_code.llm_request"), "{text}");
+    assert!(text.contains("ToolTimeout"), "{text}");
+    drop(seen);
+
+    // The `similar` score: the graph's own hybrid search answers with a
+    // score the run leads, and the score is a number.
+    let scored = app
+        .store
+        .query(
+            "MATCH (r:Run {trace_id: 'feedface0102030405060708090a0b0c'}) \
+             WITH r.embedding AS vec, coalesce(r.search_text, '') AS text \
+             CALL engram.search.hybrid({sources: [ \
+                 {name: 'dense', vector: {index: 'run_embedding', query: vec, k: 5}}, \
+                 {name: 'lexical', fulltext: {index: 'run_text', query: text, k: 5}} \
+             ], limit: 5}) \
+             YIELD node, score \
+             RETURN node.trace_id, score",
+        )
+        .unwrap();
+    assert_eq!(scored.len(), 1, "{scored:?}");
+    assert_eq!(scored[0][0], "feedface0102030405060708090a0b0c");
+    let score: f64 = scored[0][1]
+        .parse()
+        .unwrap_or_else(|e| panic!("score {:?}: {e}", scored[0][1]));
+    assert!(score > 0.0, "the hybrid score is positive: {score}");
 }

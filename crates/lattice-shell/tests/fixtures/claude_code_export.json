@@ -1,0 +1,140 @@
+{"resourceSpans": [{"resource": {"attributes": [
+  {"key": "service.name", "value": {"stringValue": "claude-code"}},
+  {"key": "service.version", "value": {"stringValue": "2.0.30"}},
+  {"key": "telemetry.sdk.name", "value": {"stringValue": "opentelemetry"}},
+  {"key": "telemetry.sdk.language", "value": {"stringValue": "nodejs"}},
+  {"key": "deployment.environment.name", "value": {"stringValue": "prod"}}
+]}, "scopeSpans": [{"scope": {"name": "@anthropic-ai/claude-code", "version": "2.0.30"}, "spans": [
+  {
+    "traceId": "feedface0102030405060708090a0b0c",
+    "spanId": "1111111111111111",
+    "name": "claude_code.interaction",
+    "kind": 1,
+    "startTimeUnixNano": "1767225600000000000",
+    "endTimeUnixNano": "1767225600182340000",
+    "status": {"code": 1},
+    "attributes": [
+      {"key": "span.type", "value": {"stringValue": "claude_code.interaction"}},
+      {"key": "session.id", "value": {"stringValue": "sess-cc-recorded-9f3a2b"}},
+      {"key": "user_prompt", "value": {"stringValue": "SENTINEL-USERPROMPT-4b21: widen the strip list in otel.rs and prove it against a recorded export"}},
+      {"key": "user_prompt_length", "value": {"intValue": "97"}},
+      {"key": "new_context", "value": {"stringValue": "SENTINEL-NEWCONTEXT-77aa: the repo root is /srv/lattice and the worktree is under .crush/wt"}},
+      {"key": "interaction.sequence", "value": {"intValue": "3"}},
+      {"key": "parent.source", "value": {"stringValue": "env"}},
+      {"key": "interaction.duration_ms", "value": {"intValue": "182340"}},
+      {"key": "lattice.eval.agent", "value": {"stringValue": "claude-code"}},
+      {"key": "lattice.eval.run_id", "value": {"stringValue": "run-cc-recorded-001"}},
+      {"key": "lattice.eval.task_outcome", "value": {"stringValue": "success"}}
+    ]
+  },
+  {
+    "traceId": "feedface0102030405060708090a0b0c",
+    "spanId": "2222222222222222",
+    "parentSpanId": "1111111111111111",
+    "name": "claude_code.llm_request",
+    "kind": 3,
+    "startTimeUnixNano": "1767225600010000000",
+    "endTimeUnixNano": "1767225600150000000",
+    "status": {"code": 1},
+    "attributes": [
+      {"key": "span.type", "value": {"stringValue": "claude_code.llm_request"}},
+      {"key": "model", "value": {"stringValue": "claude-sonnet-4-5"}},
+      {"key": "gen_ai.system", "value": {"stringValue": "anthropic"}},
+      {"key": "gen_ai.request.model", "value": {"stringValue": "claude-sonnet-4-5"}},
+      {"key": "gen_ai.response.id", "value": {"stringValue": "msg_01SENTINELRESPID55"}},
+      {"key": "gen_ai.response.finish_reasons", "value": {"arrayValue": {"values": [
+        {"stringValue": "tool_use"}
+      ]}}},
+      {"key": "input_tokens", "value": {"intValue": "1042"}},
+      {"key": "output_tokens", "value": {"intValue": "318"}},
+      {"key": "cache_read_tokens", "value": {"intValue": "512"}},
+      {"key": "cache_creation_tokens", "value": {"intValue": "0"}},
+      {"key": "gen_ai.usage.input_tokens", "value": {"intValue": "1042"}},
+      {"key": "gen_ai.usage.output_tokens", "value": {"intValue": "318"}},
+      {"key": "gen_ai.usage.total_tokens", "value": {"intValue": "1360"}},
+      {"key": "gen_ai.prompt", "value": {"arrayValue": {"values": [
+        {"stringValue": "SENTINEL-PROMPTARRAY-3c9d: user: widen the strip list in otel.rs"},
+        {"stringValue": "SENTINEL-PROMPTARRAY2-84e0: assistant: I will widen MESSAGE_CONTENT_KEYS and SECRET_KEYS"}
+      ]}}},
+      {"key": "gen_ai.prompt.0.role", "value": {"stringValue": "user"}},
+      {"key": "gen_ai.prompt.0.content", "value": {"stringValue": "SENTINEL-PROMPT0CONTENT-8e4f: widen the strip list and prove it against a recorded export"}},
+      {"key": "gen_ai.completion", "value": {"stringValue": "SENTINEL-COMPLETION-62b7: I will widen the key lists in otel.rs and add an end-to-end ingest test"}},
+      {"key": "gen_ai.system_instructions", "value": {"stringValue": "SENTINEL-SYSINSTR-1a8c: You are Claude, a meticulous Rust engineer working in the house style"}},
+      {"key": "response.model_output", "value": {"stringValue": "SENTINEL-MODELOUTPUT-9d2e: Here is the patch for crates/lattice-shell/src/otel.rs"}},
+      {"key": "system_prompt_preview", "value": {"stringValue": "SENTINEL-SYSPREVIEW-5f60: You are Claude, a meticulous Rust engineer"}},
+      {"key": "user_system_prompt", "value": {"stringValue": "SENTINEL-USERSYS-27c3: prefer the house Rust patterns and keep comments honest"}},
+      {"key": "system_reminders", "value": {"stringValue": "SENTINEL-SYSREM-88d1: never commit on the primary checkout"}},
+      {"key": "llm_request.context", "value": {"stringValue": "SENTINEL-LLMCTX-4e93: the conversation so far, summarized"}},
+      {"key": "query_source", "value": {"stringValue": "repl_main_thread"}},
+      {"key": "agent_id", "value": {"stringValue": "main"}},
+      {"key": "request_id", "value": {"stringValue": "req_sentinel_7712"}},
+      {"key": "client_request_id", "value": {"stringValue": "creq_sentinel_3308"}},
+      {"key": "attempt", "value": {"intValue": "1"}},
+      {"key": "success", "value": {"boolValue": true}},
+      {"key": "status_code", "value": {"intValue": "200"}},
+      {"key": "stop_reason", "value": {"stringValue": "tool_use"}},
+      {"key": "duration_ms", "value": {"intValue": "140000"}},
+      {"key": "ttft_ms", "value": {"intValue": "1800"}},
+      {"key": "headers", "value": {"arrayValue": {"values": [
+        {"stringValue": "x-api-key: SENTINEL-HDR-XAPIKEY-31f8"},
+        {"stringValue": "authorization: Bearer SENTINEL-HDR-AUTH-6b04"},
+        {"stringValue": "anthropic-version: 2023-06-01"}
+      ]}}},
+      {"key": "authorization", "value": {"stringValue": "Bearer SENTINEL-AUTH-b951"}},
+      {"key": "api_key", "value": {"stringValue": "SENTINEL-APIKEY-2d67"}},
+      {"key": "api-key", "value": {"stringValue": "SENTINEL-APIKEYDASH-8c13"}},
+      {"key": "x-api-key", "value": {"stringValue": "SENTINEL-XAPIKEY-5a72"}},
+      {"key": "http.request.header.x-api-key", "value": {"stringValue": "SENTINEL-REQHDR-XAPIKEY-90e4"}},
+      {"key": "http.request.headers.cookie", "value": {"stringValue": "SENTINEL-COOKIE-1fb6"}},
+      {"key": "http.response.header.set-cookie", "value": {"stringValue": "SENTINEL-RESHDR-COOKIE-73a9"}},
+      {"key": "http.response.header.x-request-id", "value": {"stringValue": "SENTINEL-RESHDR-REQID-24c5"}},
+      {"key": "db.statement", "value": {"stringValue": "SENTINEL-DBSTMT-68d2: SELECT id, body FROM spans WHERE trace_id = $trace"}}
+    ]
+  },
+  {
+    "traceId": "feedface0102030405060708090a0b0c",
+    "spanId": "3333333333333333",
+    "parentSpanId": "2222222222222222",
+    "name": "claude_code.tool",
+    "kind": 1,
+    "startTimeUnixNano": "1767225600151000000",
+    "endTimeUnixNano": "1767225600170000000",
+    "status": {"code": 1},
+    "attributes": [
+      {"key": "span.type", "value": {"stringValue": "claude_code.tool"}},
+      {"key": "tool_name", "value": {"stringValue": "Bash"}},
+      {"key": "tool_name_safe", "value": {"stringValue": "bash"}},
+      {"key": "tool_use_id", "value": {"stringValue": "toolu_sentinel_51"}},
+      {"key": "gen_ai.tool.call.id", "value": {"stringValue": "call_sentinel_52"}},
+      {"key": "bash_argv0", "value": {"stringValue": "cargo"}},
+      {"key": "bash_command_class", "value": {"stringValue": "test"}},
+      {"key": "file_path", "value": {"stringValue": "/srv/lattice/crates/lattice-shell/src/otel.rs"}},
+      {"key": "full_command", "value": {"stringValue": "cargo test --workspace --locked"}},
+      {"key": "tool_input", "value": {"stringValue": "SENTINEL-TOOLINPUT-47f1: {\"command\": \"cargo test --workspace --locked\"}"}},
+      {"key": "tool.input", "value": {"stringValue": "SENTINEL-TOOLINPUTDOT-93a8: {\"command\":\"cargo test --workspace --locked\"}"}},
+      {"key": "input.value", "value": {"stringValue": "SENTINEL-INPUTVALUE-2be6: cargo test --workspace --locked"}},
+      {"key": "new_context", "value": {"stringValue": "SENTINEL-TOOLRESULT-70c9: test result: ok. 214 passed; 0 failed"}},
+      {"key": "duration_ms", "value": {"intValue": "19000"}}
+    ]
+  },
+  {
+    "traceId": "feedface0102030405060708090a0b0c",
+    "spanId": "4444444444444444",
+    "parentSpanId": "3333333333333333",
+    "name": "claude_code.tool.execution",
+    "kind": 1,
+    "startTimeUnixNano": "1767225600152000000",
+    "endTimeUnixNano": "1767225600169000000",
+    "status": {"code": 1},
+    "attributes": [
+      {"key": "span.type", "value": {"stringValue": "claude_code.tool.execution"}},
+      {"key": "tool_use_id", "value": {"stringValue": "toolu_sentinel_51"}},
+      {"key": "gen_ai.tool.call.id", "value": {"stringValue": "call_sentinel_52"}},
+      {"key": "success", "value": {"boolValue": false}},
+      {"key": "error", "value": {"stringValue": "SENTINEL-TOOLERROR-50b7: the first attempt timed out and was retried"}},
+      {"key": "error.type", "value": {"stringValue": "ToolTimeout"}},
+      {"key": "error_class", "value": {"stringValue": "timeout"}},
+      {"key": "duration_ms", "value": {"intValue": "17000"}}
+    ]
+  }
+]}]}]}

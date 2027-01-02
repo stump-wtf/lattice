@@ -55,6 +55,13 @@
 //!   from the wire in both encodings, and `run_facts` folds one trace's
 //!   spans into the facts the run describes itself with: model, harness,
 //!   token usage, error type and duration.
+//!
+//! @joestump 01/01/2027 - Added with issue #27: the strip and secret lists
+//!   widened to what Claude Code's exporter actually carries — the system
+//!   instructions, the indexed `gen_ai.prompt.*` and `gen_ai.completion.*`
+//!   entries, the tool-call argument keys, response headers and the SQL
+//!   statement — proved against a recorded export under
+//!   `tests/fixtures`.
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -390,22 +397,46 @@ fn normalize(export: TracesData, policy: MessageContent) -> Result<Export, Error
 /// Message-content attribute keys. `gen_ai.*` are the OpenLLM semantic
 /// conventions; the bare names are what agent harnesses put on their spans.
 // Governing: ADR-0001, REQ-002
-pub const MESSAGE_CONTENT_KEYS: [&str; 9] = [
+pub const MESSAGE_CONTENT_KEYS: [&str; 22] = [
     "gen_ai.input_messages",
     "gen_ai.output_messages",
     "gen_ai.prompt",
     "gen_ai.completion",
+    "gen_ai.system_instructions",
     "prompt",
     "completion",
     "messages",
     "input",
     "output",
+    "tool.input",
+    "tool_input",
+    "input.value",
+    "tool.output",
+    "user_prompt",
+    "new_context",
+    "response.model_output",
+    "system_prompt_preview",
+    "user_system_prompt",
+    "system_reminders",
+    "llm_request.context",
+    "error",
 ];
+
+/// Key prefixes under which message content travels in nested form: the
+/// conventions index a conversation, as in `gen_ai.prompt.0.content`.
+const MESSAGE_CONTENT_KEY_PREFIXES: [&str; 2] = ["gen_ai.prompt.", "gen_ai.completion."];
 
 /// Credential-like attribute keys. These are always emptied, whatever the
 /// message-content policy.
 // Governing: ADR-0001, REQ-001
-pub const SECRET_KEYS: [&str; 3] = ["headers", "authorization", "api_key"];
+pub const SECRET_KEYS: [&str; 6] = [
+    "headers",
+    "authorization",
+    "api_key",
+    "api-key",
+    "x-api-key",
+    "db.statement",
+];
 
 /// The attribute key a runtime stamps its session identifier under. Claude
 /// Code's exporter writes `session.id` on every span; a run whose marker
@@ -434,12 +465,19 @@ pub fn ended_cleanly(span: &SpanRecord) -> Option<bool> {
     .and_then(|value| value.bool_value)
 }
 
-/// The key prefixes under which HTTP request headers travel.
-const SECRET_KEY_PREFIXES: [&str; 2] = ["http.request.header.", "http.request.headers."];
+/// The key prefixes under which HTTP request and response headers travel.
+const SECRET_KEY_PREFIXES: [&str; 3] = [
+    "http.request.header.",
+    "http.request.headers.",
+    "http.response.header.",
+];
 
 /// Whether an attribute key holds message content.
 pub fn is_message_content_key(key: &str) -> bool {
     MESSAGE_CONTENT_KEYS.contains(&key)
+        || MESSAGE_CONTENT_KEY_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
 }
 
 /// Whether an attribute key holds a credential-like secret.

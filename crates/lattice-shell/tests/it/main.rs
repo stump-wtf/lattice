@@ -120,7 +120,8 @@ mod common {
         start_with(app()).await
     }
 
-    /// A running server over a given `App`. Binds port 0 and runs the
+    /// A running server over a given `App`, so a test can carry its own
+    /// policy, tokens or embedding endpoint. Binds port 0 and runs the
     /// production `serve`.
     pub async fn start_with(app: App) -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
