@@ -37,6 +37,10 @@
 //!   kept vectorless and counted, and the startup sweep retries it. The
 //!   response, the `ingested` log line and `/healthz` all carry the counts,
 //!   and an empty `search_text` no longer goes out as an empty input.
+//!
+//! @joestump 1/1/2027 - Added on top of issue #24: `GET /v1/runs?limit=N`
+//!   lists runs newest first, so a read-only UI can enumerate them without a
+//!   trace id. The route was reserved by `is_read_route` but unregistered.
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,6 +89,11 @@ pub const DEFAULT_SIMILAR_LIMIT: usize = 10;
 /// limit reaches the search as its candidate count for both sources, so an
 /// unbounded one is a whole-graph scan bought with one query parameter.
 pub const MAX_SIMILAR_LIMIT: usize = 100;
+/// How many runs the list route answers with when `?limit=` is absent.
+pub const DEFAULT_RUNS_LIMIT: usize = 50;
+/// The most runs one list request may ask the graph to return, so one
+/// request cannot stream the whole graph back.
+pub const MAX_RUNS_LIMIT: usize = 500;
 
 /// Everything a request needs, as handles, so no `Arc`.
 #[derive(Clone)]
@@ -298,6 +307,7 @@ pub struct Accepted {
 pub fn router(app: App) -> Router {
     Router::new()
         .route("/v1/traces", post(traces))
+        .route("/v1/runs", get(runs))
         .route("/v1/runs/{trace}", get(run))
         .route("/v1/runs/{trace}/similar", get(similar))
         .route("/healthz", get(health))
@@ -410,6 +420,71 @@ const RUN_QUERY: &str = "MATCH (r:Run {trace_id: $trace})
  RETURN r.trace_id, r.run_id, r.task_outcome, r.model, r.harness, r.error_type,
         r.writer_name, r.span_count, r.tokens_input, r.tokens_output,
         r.tokens_total, r.duration_ns, r.telemetry_error, r.search_text";
+
+/// The optional `?limit=` on the list route. It arrives as text so an
+/// unparseable value is refused through the error envelope, not by axum's
+/// plain-text query rejection.
+#[derive(Deserialize)]
+struct RunsQuery {
+    limit: Option<String>,
+}
+
+/// Resolves the `?limit=` on the list route: absent is the default, an
+/// unparseable value is a bad request, and any value is clamped into the
+/// accepted range so one request cannot ask for the whole graph.
+// Governing: ADR-0004, REQ-003
+fn runs_limit(requested: Option<&str>) -> Result<usize, Error> {
+    let Some(text) = requested else {
+        return Ok(DEFAULT_RUNS_LIMIT);
+    };
+    let value = text
+        .parse::<usize>()
+        .map_err(|_| Error::BadRequest(format!("limit: {text:?} is not a number")))?;
+    Ok(value.clamp(1, MAX_RUNS_LIMIT))
+}
+
+/// The list query's columns: exactly the run read's columns, so the list and
+/// the single-run read render through the same machinery and the shapes
+/// cannot drift. The `LIMIT` is appended after, one clamped integer.
+const RUNS_LIST_QUERY: &str = "MATCH (r:Run)
+ RETURN r.trace_id, r.run_id, r.task_outcome, r.model, r.harness, r.error_type,
+        r.writer_name, r.span_count, r.tokens_input, r.tokens_output,
+        r.tokens_total, r.duration_ns, r.telemetry_error, r.search_text
+ ORDER BY r.created_at DESC
+ LIMIT";
+
+/// Runs a parameterless read-only query on a blocking task, the same way the
+/// traced read does: Engram's session hands work to its engine threads and
+/// blocks the caller for the reply.
+async fn read_list(store: Store, query: &str) -> Result<Vec<Vec<String>>, Error> {
+    let query = query.to_string();
+    tokio::time::timeout(
+        READ_TIMEOUT,
+        tokio::task::spawn_blocking(move || store.query(&query)),
+    )
+    .await
+    .map_err(|_| Error::DatabaseTimeout)?
+    .map_err(|_| Error::DatabaseTimeout)?
+    .map_err(Error::Database)
+}
+
+/// Lists runs newest first, by the `created_at` the projection stamps on
+/// every run it creates (nanosecond zoned datetimes, so runs written one
+/// after another order deterministically). The rows are the run read's own
+/// columns, so each element is a `GET /v1/runs/{trace}` body.
+// Governing: ADR-0004, REQ-003
+async fn runs(
+    State(app): State<App>,
+    Query(query): Query<RunsQuery>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let limit = runs_limit(query.limit.as_deref())?;
+    let rows = read_list(app.store.clone(), &format!("{RUNS_LIST_QUERY} {limit}")).await?;
+    let run_list: Vec<serde_json::Value> = rows.iter().map(|row| run_object(row)).collect();
+    let count = run_list.len();
+    Ok(Json(
+        serde_json::json!({ "runs": run_list, "count": count }),
+    ))
+}
 
 /// The optional `?limit=` on the similar route.
 #[derive(Deserialize)]

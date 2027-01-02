@@ -90,8 +90,8 @@ no token configured, `serve` refuses a non-loopback listen address at startup;
 `check-config` still accepts that configuration.
 
 `POST /v1/traces` requires `Authorization: Bearer <token>` matching a
-configured writer token, and `GET /v1/runs/{trace}` with its `/similar` form
-require the reader token and refuse a writer one. `/healthz` is public. A
+configured writer token, and `GET /v1/runs` with its `{trace}` and `/similar`
+forms require the reader token and refuse a writer one. `/healthz` is public. A
 missing or wrong token is refused with
 `401` before the body is read. Accepted exports are attributed by token name
 on the `ingested` log line and as `Run.writer_name`. `lattice show` and

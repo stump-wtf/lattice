@@ -225,6 +225,149 @@ async fn read_routes_take_the_reader_and_refuse_a_writer_token() {
     assert_eq!(body["error"]["code"], "unauthorized", "{body}");
 }
 
+/// A two-span export for one trace id, so several runs can be written
+/// through `POST /v1/traces` under different traces.
+fn export_for(trace: &str) -> Vec<u8> {
+    format!(
+        r#"{{"resourceSpans":[{{"resource":{{"attributes":[{{"key":"service.name","value":{{"stringValue":"crush"}}}}]}},"scopeSpans":[{{"spans":[
+            {{"traceId":"{trace}","spanId":"0102030405060708","name":"agent.run","startTimeUnixNano":"100","endTimeUnixNano":"900","attributes":[{{"key":"lattice.eval.agent","value":{{"stringValue":"crush"}}}},{{"key":"lattice.eval.run_id","value":{{"stringValue":"run-{trace}"}}}},{{"key":"lattice.eval.task_outcome","value":{{"stringValue":"success"}}}}]}},
+            {{"traceId":"{trace}","spanId":"1112131415161718","parentSpanId":"0102030405060708","name":"tool.call","startTimeUnixNano":"110","endTimeUnixNano":"150"}}
+        ]}}]}}]}}"#
+    )
+    .into_bytes()
+}
+
+/// Writes one run per trace id through the real `POST /v1/traces` route,
+/// in order, and asserts each was accepted.
+async fn write_runs(app: &lattice_shell::http::App, traces: &[&str]) {
+    for (index, trace) in traces.iter().enumerate() {
+        let (status, body) = send(app.clone(), post("/v1/traces", export_for(trace))).await;
+        assert_eq!(status, StatusCode::OK, "{index} {trace}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn the_list_route_returns_every_run_written() {
+    let app = super::common::app_with_reader();
+    let traces = [
+        "0102030405060708090a0b0c0d0e0f10",
+        "0202030405060708090a0b0c0d0e0f10",
+        "0302030405060708090a0b0c0d0e0f10",
+    ];
+    write_runs(&app, &traces).await;
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth("/v1/runs", Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 3, "{body}");
+    let runs = body["runs"].as_array().unwrap();
+    assert_eq!(runs.len(), 3, "{body}");
+    for (run, trace) in runs.iter().zip(traces.iter().rev()) {
+        assert_eq!(run["trace_id"], *trace, "{body}");
+    }
+    // Each element is the single-run read's shape. The first element is
+    // the newest write, the last trace in the list.
+    let newest = traces[2];
+    assert_eq!(runs[0]["trace_id"], newest, "{body}");
+    assert_eq!(runs[0]["task_outcome"], "success", "{body}");
+    assert_eq!(runs[0]["run_id"], format!("run-{newest}"), "{body}");
+    let (status, single) = send(
+        app.clone(),
+        get_with_auth(&format!("/v1/runs/{newest}"), Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{single}");
+    assert_eq!(runs[0], single, "the list element and the read agree");
+}
+
+#[tokio::test]
+async fn the_list_route_answers_newest_first() {
+    let app = super::common::app_with_reader();
+    let first = "0102030405060708090a0b0c0d0e0f10";
+    let last = "ff02030405060708090a0b0c0d0e0f10";
+    write_runs(&app, &[first, last]).await;
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth("/v1/runs", Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let runs = body["runs"].as_array().unwrap();
+    assert_eq!(
+        runs[0]["trace_id"], last,
+        "the last write comes first: {body}"
+    );
+    assert_eq!(runs[1]["trace_id"], first, "{body}");
+}
+
+#[tokio::test]
+async fn the_list_route_clamps_its_limit() {
+    let app = super::common::app_with_reader();
+    let traces = [
+        "0102030405060708090a0b0c0d0e0f10",
+        "0202030405060708090a0b0c0d0e0f10",
+        "0302030405060708090a0b0c0d0e0f10",
+    ];
+    write_runs(&app, &traces).await;
+    // Zero and one clamp up to one; a value past the cap clamps down but
+    // returns only what the graph holds.
+    for (name, limit, want) in [
+        ("absent", None, 3),
+        ("zero", Some("0"), 1),
+        ("one", Some("1"), 1),
+        ("past the cap", Some("999999"), 3),
+    ] {
+        let suffix = limit
+            .map(|value| format!("?limit={value}"))
+            .unwrap_or_default();
+        let (status, body) = send(
+            app.clone(),
+            get_with_auth(&format!("/v1/runs{suffix}"), Some(common::READER_TOKEN)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{name}: {body}");
+        assert_eq!(body["count"], want, "{name}: {body}");
+    }
+    assert_eq!(lattice_shell::http::DEFAULT_RUNS_LIMIT, 50);
+    assert_eq!(lattice_shell::http::MAX_RUNS_LIMIT, 500);
+}
+
+#[tokio::test]
+async fn an_unparseable_list_limit_is_a_bad_request() {
+    let app = super::common::app_with_reader();
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth("/v1/runs?limit=soon", Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "bad_request", "{body}");
+}
+
+#[tokio::test]
+async fn the_list_route_takes_the_reader_token_and_refuses_a_writer() {
+    let app = super::common::app_with_reader();
+    write_runs(&app, &["0102030405060708090a0b0c0d0e0f10"]).await;
+    // The writer token is refused on the read route.
+    let (status, body) = send(app.clone(), get_with_auth("/v1/runs", Some(common::TOKEN))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    // So is no token at all.
+    let (status, body) = send(app.clone(), get_with_auth("/v1/runs", None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert_eq!(body["error"]["code"], "unauthorized", "{body}");
+    // The reader token reads.
+    let (status, body) = send(
+        app.clone(),
+        get_with_auth("/v1/runs", Some(common::READER_TOKEN)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 1, "{body}");
+}
+
 #[tokio::test]
 async fn the_similar_route_reads_nearest_runs() {
     let app = super::common::app_with_reader();
