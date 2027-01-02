@@ -6,10 +6,11 @@
     "docusaurus": "docusaurus",
     "build-content": "node scripts/build-docs.js",
     "start": "npm run build-content && docusaurus start",
-    "build": "npm run build-content && docusaurus build",
+    "build": "npm run lint:admonitions && npm run build-content && docusaurus build",
     "clear": "docusaurus clear",
     "serve": "docusaurus serve",
-    "typecheck": "tsc"
+    "typecheck": "tsc",
+    "lint:admonitions": "node scripts/check-admonitions.js"
   },
   "dependencies": {
     "@docusaurus/core": "3.10.2",
@@ -31,8 +32,16 @@
     "webpack": "5.112.2"
   },
   "browserslist": {
-    "production": [">0.5%", "not dead", "not op_mini all"],
-    "development": ["last 3 chrome version", "last 3 firefox version", "last 5 safari version"]
+    "production": [
+      ">0.5%",
+      "not dead",
+      "not op_mini all"
+    ],
+    "development": [
+      "last 3 chrome version",
+      "last 3 firefox version",
+      "last 5 safari version"
+    ]
   },
   "engines": {
     "node": ">=20.0"
