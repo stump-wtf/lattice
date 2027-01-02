@@ -41,6 +41,9 @@
 //! @joestump 1/1/2027 - Added on top of issue #24: `GET /v1/runs?limit=N`
 //!   lists runs newest first, so a read-only UI can enumerate them without a
 //!   trace id. The route was reserved by `is_read_route` but unregistered.
+//! @joestump 01/01/2027 - Added with issue #27: `GET
+//!   /v1/runs/{trace}/spans` reads a run's spans back, in start order, so a
+//!   reader can walk the trace the graph projected.
 //!
 //! @joestump 01/01/2027 - Added with issue #39: a writer token resolves to a
 //!   `Caller` with its scopes and namespace, and a valid token without the
@@ -323,6 +326,7 @@ pub fn router(app: App) -> Router {
         .route("/v1/runs", get(runs))
         .route("/v1/runs/{trace}", get(run))
         .route("/v1/runs/{trace}/similar", get(similar))
+        .route("/v1/runs/{trace}/spans", get(spans))
         .route("/healthz", get(health))
         .fallback(|| async { Err::<(), _>(Error::NoRoute) })
         .layer(middleware::from_fn_with_state(app.clone(), authenticate))
@@ -549,6 +553,47 @@ async fn run(
     Ok(Json(run_object(row)))
 }
 
+/// The query that reads one run's spans through the `CONTAINS` edges.
+const SPANS_QUERY: &str = "MATCH (r:Run {trace_id: $trace})-[:CONTAINS]->(s:Span)
+ RETURN s.trace_id, s.span_id, s.name, s.start_ns, s.end_ns,
+        s.telemetry_error, s.parent_span_id";
+
+/// Reads one run's spans back, in start order. An unknown trace is a
+/// refusal, like the run read; a known run with no spans yet is an empty
+/// list, because a run can exist before its first span lands.
+// Governing: ADR-0004, REQ-003
+async fn spans(
+    State(app): State<App>,
+    Path(trace): Path<String>,
+) -> Result<Json<serde_json::Value>, Error> {
+    let exists = read(
+        app.store.clone(),
+        &trace,
+        "MATCH (r:Run {trace_id: $trace}) RETURN count(r)",
+    )
+    .await?;
+    let count = exists
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|text| text.parse::<usize>().ok())
+        .unwrap_or_default();
+    if count == 0 {
+        return Err(Error::Search(format!("no run for trace {trace}")));
+    }
+    let mut rows = read(app.store.clone(), &trace, SPANS_QUERY).await?;
+    // The timestamps are stored as decimal strings, so the graph's own
+    // order is a string order; sort on the parsed number instead.
+    rows.sort_by_key(|row| {
+        row.get(3)
+            .and_then(|cell| cell.parse::<i64>().ok())
+            .unwrap_or(i64::MAX)
+    });
+    let spans: Vec<serde_json::Value> = rows.iter().map(|row| span_object(row)).collect();
+    Ok(Json(
+        serde_json::json!({ "trace_id": trace, "spans": spans }),
+    ))
+}
+
 /// Finds the runs nearest one trace, by the graph's own hybrid search: the
 /// run's vector through the vector index and its text through the fulltext
 /// index, fused by ranked reciprocal fusion, nearest first. An unknown trace
@@ -644,6 +689,22 @@ fn run_object(row: &[String]) -> serde_json::Value {
         map.insert((*column).to_string(), value);
     }
     serde_json::Value::Object(map)
+}
+
+/// Renders one span row as a JSON object, one key per column. The
+/// timestamps stay the decimal strings the graph holds; parsing them is the
+/// client's job. A missing telemetry flag is not an error.
+fn span_object(row: &[String]) -> serde_json::Value {
+    let cell = |index: usize| row.get(index).map(String::as_str).unwrap_or("");
+    serde_json::json!({
+        "trace_id": cell(0),
+        "span_id": cell(1),
+        "name": cell(2),
+        "start_ns": cell(3),
+        "end_ns": cell(4),
+        "telemetry_error": matches!(cell(5), "true" | "1"),
+        "parent_span_id": cell(6),
+    })
 }
 
 /// What one embedding pass did, for the response and the log line.
