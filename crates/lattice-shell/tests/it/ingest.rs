@@ -1071,7 +1071,7 @@ fn the_span_kind_names_cover_the_otlp_values() {
 /// The names `SHOW INDEXES` lists, in the order the graph holds them.
 fn index_names(store: &Store) -> Vec<String> {
     store
-        .query("SHOW INDEXES")
+        .query("SHOW INDEXES YIELD name")
         .unwrap()
         .into_iter()
         .map(|row| row[0].clone())
@@ -1198,7 +1198,7 @@ async fn ingest_embeds_the_run_in_process_without_a_network_endpoint() {
     // Engram runs inside the engine — no endpoint was ever contacted.
     let sizes = app
         .store
-        .query("MATCH (r:Run) RETURN size(r.embedding)")
+        .query("MATCH (r:Run) RETURN vector_dimension_count(r.embedding)")
         .unwrap();
     assert_eq!(sizes, [["384"]]);
     let without = app
@@ -1238,7 +1238,7 @@ async fn a_second_export_does_not_embed_the_run_again() {
     }
     let runs = app
         .store
-        .query("MATCH (r:Run) RETURN count(r), size(r.embedding)")
+        .query("MATCH (r:Run) RETURN count(r), vector_dimension_count(r.embedding)")
         .unwrap();
     assert_eq!(runs, [["1", "384"]]);
 }
