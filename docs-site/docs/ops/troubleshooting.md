@@ -93,7 +93,7 @@ OTLP over HTTP only. Set `OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf` (or
 | `body_refused` | The body could not be read |
 | `bad_request` | `GET /v1/runs?limit=` with a value that is not a non-negative integer |
 
-:::tip Compression
+:::tip[Compression]
 The receiver does not decompress. A sender that gzips its exports, as some
 collectors' OTLP/HTTP exporters do by default, gets `malformed_export`.
 Turn compression off for the Lattice exporter, for example

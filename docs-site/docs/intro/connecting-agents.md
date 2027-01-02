@@ -265,7 +265,7 @@ to read the run back.
 | The configuration is invalid, or `hook.timeout_seconds` is `0` | `1` | `2` |
 | The stdin event can't be parsed, for example because `session_id` is missing | `1` | n/a |
 
-:::note Why the hook never exits 2
+:::note[Why the hook never exits 2]
 Claude Code treats exit code 2 from a `Stop` hook as a blocking error. It
 shows stderr to the agent and refuses the stop. A telemetry failure must not
 wedge a session, so `lattice hook` turns every failure that would exit 2 into
@@ -284,7 +284,7 @@ both the runtime's spans and the marker, and its measures fold from all of
 them. The run's totals are recalculated whenever its own trace is written,
 which happens each time the hook fires.
 
-:::caution Token totals can count twice
+:::caution[Token totals can count twice]
 The run's token totals are the sum over every span it holds, and the hook's
 span already carries the whole transcript's usage. If the runtime's own spans
 also report `gen_ai.usage.*` attributes, the same tokens are counted once on

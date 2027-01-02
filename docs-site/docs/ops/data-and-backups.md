@@ -18,7 +18,7 @@ other state, no external database and no cache to rebuild.
 | Environment | `LATTICE_DB__PATH=/data` (the image sets this) |
 | Flag | `lattice serve --data-dir /data`, and the same flag on `show`, `similar` and `embed` |
 
-:::warning No path means no data
+:::warning[No path means no data]
 When no path is set, `serve` runs on an **in-memory** database and everything
 it receives is gone when it stops. That mode exists for tests. The container
 image always sets `/data`; a binary you run yourself needs `--data-dir` or
@@ -165,7 +165,7 @@ text has not changed since is skipped, with or without `--all`. So `--all`
 re-embeds the runs whose text changed, and runs whose vector predates the
 hash, but not runs that are already up to date.
 
-:::note Switching embedding models
+:::note[Switching embedding models]
 Because of that hash, neither the startup sweep nor `embed --all` re-embeds
 runs under a new model. Vectors from the old model stay on existing runs while
 new runs get the new model's, and similarity between the two sets means

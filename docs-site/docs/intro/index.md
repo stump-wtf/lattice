@@ -19,7 +19,7 @@ webhook-to-task queue, is to webhooks. It receives events that are already
 being emitted, keeps a durable record of them, and leaves the decisions to
 the process that owns them.
 
-:::caution Pre-alpha
+:::caution[Pre-alpha]
 Lattice is pre-alpha. The trace receiver, run reconstruction, outcome
 markers, the Claude Code run-outcome hook, embeddings and similar-run search
 are built. Model judges, skill extraction and hill climbing are **planned,

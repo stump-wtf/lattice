@@ -151,7 +151,7 @@ value = "<another-writer-token>"
 message_content = "keep"   # or "strip"
 ```
 
-:::note TOML tables
+:::note[TOML tables]
 Each key belongs to the table header above it. Put `reader_token` under
 `[auth]` before the first `[[auth.writer_tokens]]` entry; written after one,
 it becomes a field of that writer token and the file is refused as an unknown

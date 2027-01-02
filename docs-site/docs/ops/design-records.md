@@ -105,7 +105,7 @@ and matching case-insensitively. A missing header SHALL retain JSON behavior. ..
 
 The number is what a `Governing:` comment cites, as `ADR-0001, REQ-004`.
 
-:::note A spec can trail its ADR
+:::note[A spec can trail its ADR]
 The receiver spec's REQ-001 still says every route except `/healthz` takes a
 writer token. ADR-0004's amendment, and the code, give the read routes under
 `/v1/runs` their own reader token. Where the two disagree, the amended ADR and

@@ -151,7 +151,7 @@ The same counts come back in the `POST /v1/traces` response body.
 | Refusals | `request refused` lines with code `unauthorized` | None after rollout | A sender has a wrong or revoked token |
 | Duplicates | `ingested` `duplicates` | Occasional | A steady high share: a sender is re-exporting the same spans |
 
-:::tip A bad key hides from the breaker
+:::tip[A bad key hides from the breaker]
 A wrong API key or an unknown model makes the provider answer 401, 403 or
 404. Those count as request errors, not endpoint failures, so
 `embedding.failures` stays `0` and the breaker never opens. The symptoms are

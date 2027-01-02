@@ -184,7 +184,7 @@ The response is one JSON object with these 14 keys:
 
 [Run attributes](./run-attributes.md#run) defines each property.
 
-:::caution Absent values read as the string `"null"`
+:::caution[Absent values read as the string `"null"`]
 A run property that was never set comes back as the **string** `"null"`,
 not JSON `null`, as in the `GET /v1/runs` example above: the graph hands an
 unset property back as its text form, and the read renders that text. This

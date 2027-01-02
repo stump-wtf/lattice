@@ -14,7 +14,7 @@ second half covers how the code is built: the split between the decision core
 and the shell, how the Verus proofs and mutants keep the core honest, and
 where the design records are kept.
 
-:::caution Pre-alpha
+:::caution[Pre-alpha]
 Lattice is pre-alpha. The receiver, the run projection, the run-outcome hook,
 the read routes and the embedding pass are built. Model judges, skill
 extraction and hill climbing are planned, not shipped. Expect configuration

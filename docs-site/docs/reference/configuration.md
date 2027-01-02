@@ -283,7 +283,7 @@ The limit on one embeddings request, in seconds.
   `embedding: the embedding configuration is not usable: timeout_seconds must be above zero`
   (exit 2).
 
-:::note A failing endpoint never blocks ingest
+:::note[A failing endpoint never blocks ingest]
 A request that times out, fails to connect, or gets a 5xx or 429 counts
 toward a circuit breaker. After 3 such failures in a row the breaker opens
 for 30 seconds, then lets one trial call through. A 4xx other than 429,

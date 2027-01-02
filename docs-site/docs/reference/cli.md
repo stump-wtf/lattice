@@ -320,7 +320,7 @@ exhaustive `match` in `error.rs`. The same code also decides the
 | `3` | `unauthorized` | reserved in the table. The CLI reaches a server only through `--url`, whose failures exit 5 |
 | `5` | `not_found`: a search that could not be served. An unknown trace, a run without a vector, or **any** failed `--url` read | `show`, `similar` |
 
-:::caution Reads over `--url` always fail with 5
+:::caution[Reads over `--url` always fail with 5]
 `show --url` and `similar --url` report every failure as a search error,
 exit 5. That includes a 401 from a wrong reader token, a server that cannot
 be reached, and a non-JSON answer. The message after `lattice: search: `

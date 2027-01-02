@@ -136,7 +136,7 @@ not. Changing the policy affects later exports only. Content already stored
 stays until you delete the data directory
 ([otel spec](/specs/otel/spec) REQ-003).
 
-:::caution Do not name a marker after a governed key
+:::caution[Do not name a marker after a governed key]
 Content rules run before markers are read. If you set an `eval.*` attribute
 name to a key on either list, such as `input`, its value may be emptied
 first and the marker will never be found.

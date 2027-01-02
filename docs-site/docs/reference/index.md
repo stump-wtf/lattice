@@ -32,7 +32,7 @@ two disagree, these pages follow the code and cite it.
 | Error shape | `{"error": {"code", "message", "violations"}}` |
 | Logs | JSON lines on stderr, filtered by `RUST_LOG` (default `info`) |
 
-:::note Pre-alpha
+:::note[Pre-alpha]
 Lattice is pre-alpha. It receives traces, rebuilds runs, reads them back and
 embeds them. Model judges, skill extraction and hill climbing are planned and
 have not been built. Nothing in this section configures them, because the

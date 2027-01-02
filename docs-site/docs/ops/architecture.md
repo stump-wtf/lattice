@@ -54,7 +54,7 @@ What the core does not have is as important as what it has:
 Each rule is enforced by a build gate, not by review; see
 [Verification](./verification.md).
 
-:::note Planned, not shipped
+:::note[Planned, not shipped]
 The core already holds the promotion gate, but nothing in the shell runs
 experiments yet. Model judges, skill extraction and hill climbing are planned.
 Only a deterministic judge exists, and until model judges and a calibration

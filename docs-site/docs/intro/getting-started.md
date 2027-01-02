@@ -42,7 +42,7 @@ several minutes. Later builds are incremental.
 You should see the subcommands `serve`, `check-config`, `show`, `similar`,
 `embed`, `hook` and `outcome`.
 
-:::tip Container instead
+:::tip[Container instead]
 To run Lattice in a container, build the image yourself from the same clone
 with `make image`, or `docker build -t lattice .`. No image is published to
 a public registry. [Operations](/docs/ops) covers running it.
@@ -85,7 +85,7 @@ Everything else shows its default. [Configuration](/docs/reference/configuration
 covers the TOML file (`--config <file>` or `LATTICE_CONFIG`) and every other
 setting.
 
-:::note Loopback without tokens
+:::note[Loopback without tokens]
 With no writer token configured, `serve` still starts on a loopback address
 such as the default `127.0.0.1:4318`. It refuses to start on any other address.
 Every write still needs a valid writer token, so with none configured every
