@@ -11,14 +11,14 @@
 # @joestump 12/26/2026 - Added, to deploy Lattice on StumpCloud.
 # @joestump 12/29/2026 - Documented the writer-token requirement.
 # @joestump-agent 01/01/2027 - The `kingfisher` scrubber (issue #40) links
-#   Vectorscan, which has no prebuilt archive for x86_64 musl, so the build
-#   stage compiles it from source: cmake, a C++ compiler, Boost headers and
-#   Ragel.
+#   Vectorscan. Its build script downloads a checksum-pinned prebuilt archive
+#   for the musl target with curl, and links the static C++ runtime from g++.
 
 FROM rust:1.96-alpine AS build
-# mimalloc, Engram's allocator, is C. git fetches Engram and vstd. Vectorscan,
-# Kingfisher's regex engine, is C++ built with cmake, Boost and Ragel.
-RUN apk add --no-cache musl-dev make git cmake g++ boost-dev ragel python3 linux-headers pkgconf
+# mimalloc, Engram's allocator, is C. git fetches Engram and vstd. curl fetches
+# the prebuilt Vectorscan, Kingfisher's C++ regex engine; g++ carries the
+# static libstdc++ it links against.
+RUN apk add --no-cache musl-dev make git curl g++
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p lattice-shell --bin lattice
