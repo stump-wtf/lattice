@@ -6,8 +6,8 @@
 
 The system SHALL empty the values of `authorization`, `api_key`, `api-key`,
 `x-api-key`, `headers`, and `db.statement`, and every key under
-`http.request.header.`, `http.request.headers.` or `http.response.header.` on
-spans and resources before projection. No setting SHALL disable this rule.
+`http.request.header.`, `http.request.headers.`, `http.response.header.` or
+`http.response.headers.` on spans and resources before projection. No setting SHALL disable this rule.
 
 #### Scenario: secrets under keep
 

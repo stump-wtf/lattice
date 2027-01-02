@@ -671,6 +671,7 @@ fn policy_keys() -> Vec<&'static str> {
         .chain([
             "http.request.header.authorization",
             "http.request.headers.cookie",
+            "http.response.headers.set-cookie",
         ])
         .collect()
 }
@@ -682,6 +683,7 @@ fn secret_keys() -> Vec<&'static str> {
         .chain([
             "http.request.header.authorization",
             "http.request.headers.cookie",
+            "http.response.headers.set-cookie",
         ])
         .collect()
 }

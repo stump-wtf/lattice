@@ -252,7 +252,8 @@ Message-content keys are `gen_ai.input_messages`, `gen_ai.output_messages`,
 `gen_ai.prompt.` or `gen_ai.completion.` — the conventions index a conversation
 as `gen_ai.prompt.0.content`. Credential-like keys are `authorization`,
 `api_key`, `api-key`, `x-api-key`, `headers`, and `db.statement`, and every
-`http.request.header.`, `http.request.headers.` or `http.response.header.` key;
+`http.request.header.`, `http.request.headers.`, `http.response.header.` or
+`http.response.headers.` key;
 no setting turns that rule off. An unknown policy value fails at startup.
 
 ```toml

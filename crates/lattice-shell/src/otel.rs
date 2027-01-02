@@ -466,10 +466,11 @@ pub fn ended_cleanly(span: &SpanRecord) -> Option<bool> {
 }
 
 /// The key prefixes under which HTTP request and response headers travel.
-const SECRET_KEY_PREFIXES: [&str; 3] = [
+const SECRET_KEY_PREFIXES: [&str; 4] = [
     "http.request.header.",
     "http.request.headers.",
     "http.response.header.",
+    "http.response.headers.",
 ];
 
 /// Whether an attribute key holds message content.
