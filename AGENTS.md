@@ -89,6 +89,16 @@ read routes. Token values are secrets and print as `"***"`. With
 no token configured, `serve` refuses a non-loopback listen address at startup;
 `check-config` still accepts that configuration.
 
+A writer token may carry `scopes` and a `namespace` (ADR-0007, ADR-0009,
+`src/auth.rs`). No `scopes` means `["traces:write"]`. Every other scope
+(`memories:read`, `memories:write`, `files:write`, `skills:read`,
+`memories:admin`) needs a `namespace`; an unknown scope or a missing
+namespace is refused at load, naming the token, never its value. The auth
+layer inserts a `Caller { name, scopes, namespace }` extension; a route's
+scope lives in `auth::route_scope`, and a handler that decides per call uses
+`Caller::require`. A valid token without the scope is `403`; a missing or
+wrong one stays `401`.
+
 `POST /v1/traces` requires `Authorization: Bearer <token>` matching a
 configured writer token, and `GET /v1/runs` with its `{trace}` and `/similar`
 forms require the reader token and refuse a writer one. `/healthz` is public. A
@@ -107,7 +117,9 @@ is how a run is read back while `serve` holds the data directory.
   property allowlist), `protobuf` (JSON/protobuf parity, policy and refusals),
   `cli` (the built binary: exit codes, streams,
   `--help` snapshots, loopback startup rule, captured-output secret checks,
-  unknown policy startup failure), `parse` (proptest: no input panics).
+  unknown policy startup failure), `parse` (proptest: no input panics),
+  `scopes` (default scopes, 403 against 401, the namespace rule and the
+  isolation note through the binary).
 - A name is a sentence true when it passes. Got comes first.
 - A parser gets proptest. A command runs the built binary. A route is
   called on the router. A stream or a shutdown uses a real listener on

@@ -146,6 +146,27 @@ refused at startup without echoing the value. The name is attribution, not a
 role: any valid token may write traces. Accepted exports log the writer name
 and store it as `Run.writer_name`. Token values are never logged or printed.
 
+A token may also carry `scopes` and a `namespace` (ADR-0007, ADR-0009). An
+entry with no `scopes` means `["traces:write"]`, so the tokens above keep
+working unchanged. The scopes are `traces:write`, `memories:read`,
+`memories:write`, `files:write`, `skills:read` and `memories:admin`; every
+scope but `traces:write` needs the token's `namespace`, and `check-config`
+refuses one without it, or an unknown scope, naming the token and never its
+value. `POST /v1/traces` requires `traces:write`: a valid token without it
+receives 403, while a missing or wrong token still receives 401.
+
+```toml
+[[auth.writer_tokens]]
+name = "joe-memories"
+value = "replace-with-a-third-secret"
+scopes = ["memories:read", "memories:write"]
+namespace = "joe"
+```
+
+The graph is embedded, which has no accounts, so namespace isolation is
+enforced by Lattice alone; `check-config` notes this on stderr whenever a
+token names a namespace.
+
 The read routes take one reader credential instead of a named list:
 
 ```toml
