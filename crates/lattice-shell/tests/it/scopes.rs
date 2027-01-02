@@ -88,6 +88,22 @@ async fn a_valid_token_without_traces_write_is_forbidden_and_nothing_is_stored()
     assert_eq!(rows[0][0], "0");
 }
 
+/// The scope is checked before the body is read: a body that is not OTLP
+/// still answers 403 for a valid token without the scope, not 400.
+#[tokio::test]
+async fn the_scope_is_refused_before_the_body_is_read() {
+    let request = Request::post("/v1/traces")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {MEMORY_TOKEN}"))
+        .body(Body::from("not an OTLP export"))
+        .unwrap();
+    let response = lattice_shell::http::router(app())
+        .oneshot(request)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn a_missing_or_wrong_token_is_still_unauthorized() {
     for token in [None, Some("not-a-configured-token")] {

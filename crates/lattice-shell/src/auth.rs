@@ -278,6 +278,16 @@ mod tests {
         assert_eq!(caller.namespace.as_deref(), Some("joe"));
     }
 
+    /// A token built without load-time validation, say by a caller of
+    /// `App::new`, fails closed: an unknown scope grants nothing, not the
+    /// default.
+    #[test]
+    fn an_unparsed_scope_grants_nothing() {
+        let caller = Caller::from_token(&token(Some(&["traces:writ"]), Some("joe")));
+        assert!(caller.scopes.is_empty());
+        assert!(caller.require(Scope::TracesWrite).is_err());
+    }
+
     #[test]
     fn only_traces_write_is_namespace_free() {
         for scope in Scope::ALL {
