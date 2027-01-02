@@ -20,6 +20,10 @@
 //! @joestump-agent 12/26/2026 - The score range is a `Score` newtype rather
 //!   than a spec'd float check: Verus ships no float axioms on purpose, and
 //!   the house rule forbids assuming one. `Score::new` is the gate.
+//!
+//! @joestump-agent 01/01/2027 - Added the scrubbing decisions with issue #40
+//!   (ADR-0010): the union of scrubber findings, a redaction plan that keeps
+//!   no byte of any finding, and the servable predicate.
 #![no_std]
 // Verus proves these cannot overflow or go out of bounds. Clippy cannot see
 // that. `ptr_arg` is for `&Vec` parameters, which Verus needs for `cites@`.
@@ -765,6 +769,614 @@ pub mod promotion {
             candidate.arm.runs < baseline.arm.runs
                 ==> !spec_evidence_holds(baseline, candidate),
     {
+    }
+}
+
+/// Scrubbing
+///
+/// Scrubbers report findings and Lattice redacts (ADR-0010). This module is
+/// the part of that which decides: the union of every scrubber's findings,
+/// the redaction plan that removes every byte of that union and nothing
+/// else, and the servable predicate that withholds content unless every
+/// required scrubber answered and its source qualifies.
+///
+/// The core never sees text. The shell passes the text's length and the
+/// findings' byte ranges, and renders the plan this returns. A range past the
+/// end of the text stops at the end; an empty or inverted range covers
+/// nothing. Every function here is total.
+///
+/// @joestump-agent 01/01/2027 - Added with issue #40. A redacted run names
+///   one finding that covers its first byte, so the shell can print one
+///   `[REDACTED:<category>]` marker per run. The servable predicate needs at
+///   least one required answer: a pipeline of optional scrubbers only, or
+///   none at all, would otherwise pass it vacuously.
+pub mod scrub {
+    use super::*;
+    use alloc::vec::Vec;
+
+    use crate::outcome::TaskResult;
+
+    /// One scrubber's finding: bytes `start..end` of the text must not be
+    /// served. Its category, confidence and scrubber stay in the shell.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Finding {
+        pub start: usize,
+        pub end: usize,
+    }
+
+    /// One run of a redaction plan: bytes `start..end` of the text, either
+    /// kept as they are or replaced by one marker. For a redacted run,
+    /// `finding` is the index of a finding that covers its first byte, which
+    /// the marker takes its category from; a kept run leaves it zero.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Part {
+        pub keep: bool,
+        pub start: usize,
+        pub end: usize,
+        pub finding: usize,
+    }
+
+    /// Whether a finding covers a byte.
+    pub open spec fn spec_covers(finding: Finding, byte: int) -> bool {
+        finding.start <= byte && byte < finding.end
+    }
+
+    /// Whether any of the first `count` findings covers a byte.
+    pub open spec fn spec_covered_by_first(findings: Seq<Finding>, count: int, byte: int) -> bool {
+        exists|k: int| 0 <= k < count && #[trigger] spec_covers(findings[k], byte)
+    }
+
+    /// Whether any finding covers a byte: the union of every scrubber's
+    /// findings, taken at one byte.
+    pub open spec fn spec_covered(findings: Seq<Finding>, byte: int) -> bool {
+        spec_covered_by_first(findings, findings.len() as int, byte)
+    }
+
+    /// Whether a part holds a byte.
+    pub open spec fn spec_in_part(part: Part, byte: int) -> bool {
+        part.start <= byte && byte < part.end
+    }
+
+    /// Whether some part holds a byte.
+    pub open spec fn spec_placed(parts: Seq<Part>, byte: int) -> bool {
+        exists|k: int| 0 <= k < parts.len() && #[trigger] spec_in_part(parts[k], byte)
+    }
+
+    /// Whether `parts` is a redaction plan for a text of `len` bytes: the
+    /// parts tile the text in order, a kept part holds no byte any finding
+    /// covers, and a redacted part holds only such bytes and names a finding
+    /// that covers its first one.
+    pub open spec fn spec_plan(findings: Seq<Finding>, len: int, parts: Seq<Part>) -> bool {
+        &&& len == 0 ==> parts.len() == 0
+        &&& len > 0 ==> parts.len() > 0 && parts[0].start == 0 && parts.last().end == len
+        &&& forall|k: int| 0 <= k < parts.len() ==> #[trigger] parts[k].start < parts[k].end
+        &&& forall|k: int| 0 <= k < parts.len() - 1 ==> #[trigger] parts[k].end == parts[k + 1].start
+        &&& forall|j: int| 0 <= j < len ==> #[trigger] spec_placed(parts, j)
+        &&& forall|k: int, j: int|
+            0 <= k < parts.len() && #[trigger] spec_in_part(parts[k], j) ==> parts[k].keep
+                == !spec_covered(findings, j)
+        &&& forall|k: int|
+            0 <= k < parts.len() && !(#[trigger] parts[k]).keep ==> parts[k].finding
+                < findings.len() && spec_covers(findings[parts[k].finding as int], parts[k].start as int)
+    }
+
+    /// The union of every finding over a text of `len` bytes, one entry per
+    /// byte: zero where no finding covers it, and `k + 1` where finding `k`
+    /// does.
+    ///
+    /// Governing: ADR-0010 (Lattice takes the union of every finding, so a
+    /// scrubber can add a finding but cannot remove another's).
+    pub fn union(findings: &Vec<Finding>, len: usize) -> (cover: Vec<usize>)
+        ensures
+            cover.len() == len,
+            forall|j: int| 0 <= j < len ==> (#[trigger] cover[j] > 0) == spec_covered(findings@, j),
+            forall|j: int|
+                0 <= j < len && #[trigger] cover[j] > 0 ==> cover[j] - 1 < findings.len()
+                    && spec_covers(findings@[cover[j] - 1], j),
+    {
+        let mut cover: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                0 <= i <= len,
+                cover.len() == i,
+                forall|j: int| 0 <= j < i ==> #[trigger] cover[j] == 0,
+            decreases len - i,
+        {
+            cover.push(0);
+            i += 1;
+        }
+        let mut k: usize = 0;
+        while k < findings.len()
+            invariant
+                0 <= k <= findings.len(),
+                cover.len() == len,
+                forall|j: int|
+                    0 <= j < len ==> (#[trigger] cover[j] > 0) == spec_covered_by_first(
+                        findings@,
+                        k as int,
+                        j,
+                    ),
+                forall|j: int|
+                    0 <= j < len && #[trigger] cover[j] > 0 ==> cover[j] - 1 < k && spec_covers(
+                        findings@[cover[j] - 1],
+                        j,
+                    ),
+            decreases findings.len() - k,
+        {
+            let finding = findings[k];
+            let stop = if finding.end < len {
+                finding.end
+            } else {
+                len
+            };
+            let mut j: usize = finding.start;
+            while j < stop
+                invariant
+                    0 <= k < findings.len(),
+                    finding == findings@[k as int],
+                    stop <= len,
+                    stop <= finding.end,
+                    finding.start <= j,
+                    j <= stop || j == finding.start,
+                    cover.len() == len,
+                    forall|x: int|
+                        0 <= x < len ==> (#[trigger] cover[x] > 0) == (spec_covered_by_first(
+                            findings@,
+                            k as int,
+                            x,
+                        ) || (finding.start <= x < j)),
+                    forall|x: int|
+                        0 <= x < len && #[trigger] cover[x] > 0 ==> cover[x] - 1 < k + 1
+                            && spec_covers(findings@[cover[x] - 1], x),
+                decreases stop - j,
+            {
+                cover.set(j, k + 1);
+                j += 1;
+            }
+            proof {
+                assert forall|x: int| 0 <= x < len implies (#[trigger] cover[x] > 0)
+                    == spec_covered_by_first(findings@, k + 1, x) by {
+                    if spec_covered_by_first(findings@, k + 1, x) {
+                        let w = choose|w: int| 0 <= w < k + 1 && #[trigger] spec_covers(findings@[w], x);
+                        if w < k {
+                            assert(spec_covered_by_first(findings@, k as int, x));
+                        } else {
+                            assert(finding.start <= x < j);
+                        }
+                    }
+                    if cover[x] > 0 {
+                        if spec_covered_by_first(findings@, k as int, x) {
+                            let w = choose|w: int| 0 <= w < k && #[trigger] spec_covers(findings@[w], x);
+                            assert(spec_covers(findings@[w], x));
+                        } else {
+                            assert(spec_covers(findings@[k as int], x));
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+        cover
+    }
+
+    /// The redaction plan for a text of `len` bytes: runs of bytes to keep
+    /// and runs to replace, in order, covering the whole text.
+    ///
+    /// Governing: ADR-0010 (the redacted output contains no byte of any
+    /// finding's range, and Lattice redacts once).
+    pub fn redact(findings: &Vec<Finding>, len: usize) -> (parts: Vec<Part>)
+        ensures
+            spec_plan(findings@, len as int, parts@),
+    {
+        let cover = union(findings, len);
+        let mut parts: Vec<Part> = Vec::new();
+        let mut i: usize = 0;
+        while i < len
+            invariant
+                0 <= i <= len,
+                cover.len() == len,
+                forall|j: int| 0 <= j < len ==> (#[trigger] cover[j] > 0) == spec_covered(findings@, j),
+                forall|j: int|
+                    0 <= j < len && #[trigger] cover[j] > 0 ==> cover[j] - 1 < findings.len()
+                        && spec_covers(findings@[cover[j] - 1], j),
+                spec_plan(findings@, i as int, parts@),
+            decreases len - i,
+        {
+            let keep = cover[i] == 0;
+            let n = parts.len();
+            let ghost before = parts@;
+            if n > 0 && parts[n - 1].keep == keep {
+                let last = parts[n - 1];
+                parts.set(
+                    n - 1,
+                    Part { keep: last.keep, start: last.start, end: i + 1, finding: last.finding },
+                );
+                proof {
+                    assert forall|j: int| 0 <= j < i + 1 implies #[trigger] spec_placed(
+                        parts@,
+                        j,
+                    ) by {
+                        if j == i {
+                            assert(spec_in_part(parts@[n - 1], j));
+                        } else {
+                            assert(spec_placed(before, j));
+                            let w = choose|w: int| 0 <= w < before.len() && #[trigger] spec_in_part(
+                                before[w],
+                                j,
+                            );
+                            assert(spec_in_part(parts@[w], j));
+                        }
+                    }
+                    assert forall|k: int, j: int|
+                        0 <= k < parts@.len() && #[trigger] spec_in_part(
+                            parts@[k],
+                            j,
+                        ) implies parts@[k].keep == !spec_covered(findings@, j) by {
+                        if k == n - 1 && j == i {
+                        } else {
+                            assert(spec_in_part(before[k], j));
+                        }
+                    }
+                    assert forall|k: int| 0 <= k < parts@.len() - 1 implies #[trigger] parts@[k].end
+                        == parts@[k + 1].start by {
+                        assert(before[k].end == before[k + 1].start);
+                    }
+                }
+            } else {
+                let finding = if keep {
+                    0
+                } else {
+                    cover[i] - 1
+                };
+                parts.push(Part { keep, start: i, end: i + 1, finding });
+                proof {
+                    assert forall|j: int| 0 <= j < i + 1 implies #[trigger] spec_placed(
+                        parts@,
+                        j,
+                    ) by {
+                        if j == i {
+                            assert(spec_in_part(parts@[n as int], j));
+                        } else {
+                            assert(spec_placed(before, j));
+                            let w = choose|w: int| 0 <= w < before.len() && #[trigger] spec_in_part(
+                                before[w],
+                                j,
+                            );
+                            assert(spec_in_part(parts@[w], j));
+                        }
+                    }
+                    assert forall|k: int, j: int|
+                        0 <= k < parts@.len() && #[trigger] spec_in_part(
+                            parts@[k],
+                            j,
+                        ) implies parts@[k].keep == !spec_covered(findings@, j) by {
+                        if k < n {
+                            assert(spec_in_part(before[k], j));
+                        }
+                    }
+                    assert forall|k: int| 0 <= k < parts@.len() - 1 implies #[trigger] parts@[k].end
+                        == parts@[k + 1].start by {
+                        if k < n - 1 {
+                            assert(before[k].end == before[k + 1].start);
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        parts
+    }
+
+    /// Safety: a finding's bytes are in the union, whichever scrubber
+    /// reported it, so no other scrubber's answer can take them out.
+    pub proof fn lemma_union_keeps_every_finding(findings: Seq<Finding>, k: int, byte: int)
+        requires
+            0 <= k < findings.len(),
+            findings[k].start <= byte < findings[k].end,
+        ensures
+            spec_covered(findings, byte),
+    {
+        assert(spec_covers(findings[k], byte));
+    }
+
+    /// Liveness: a byte in the union lies in some finding's range, so the
+    /// union adds nothing no scrubber reported.
+    pub proof fn lemma_union_adds_nothing(findings: Seq<Finding>, byte: int)
+        requires
+            forall|k: int| 0 <= k < findings.len() ==> !(#[trigger] findings[k].start <= byte
+                && byte < findings[k].end),
+        ensures
+            !spec_covered(findings, byte),
+    {
+        if spec_covered(findings, byte) {
+            let w = choose|w: int| 0 <= w < findings.len() && #[trigger] spec_covers(findings[w], byte);
+            assert(findings[w].start <= byte && byte < findings[w].end);
+        }
+    }
+
+    /// The union of two scrubbers' findings is the union of each: appending
+    /// one's findings to another's can cover a byte but never uncover one.
+    pub proof fn lemma_union_composes(head: Seq<Finding>, tail: Seq<Finding>, byte: int)
+        ensures
+            spec_covered(head + tail, byte) == (spec_covered(head, byte) || spec_covered(tail, byte)),
+    {
+        let all = head + tail;
+        if spec_covered(all, byte) {
+            let w = choose|w: int| 0 <= w < all.len() && #[trigger] spec_covers(all[w], byte);
+            if w < head.len() {
+                assert(all[w] == head[w]);
+                assert(spec_covers(head[w], byte));
+            } else {
+                assert(all[w] == tail[w - head.len()]);
+                assert(spec_covers(tail[w - head.len()], byte));
+            }
+        }
+        if spec_covered(head, byte) {
+            let w = choose|w: int| 0 <= w < head.len() && #[trigger] spec_covers(head[w], byte);
+            assert(all[w] == head[w]);
+            assert(spec_covers(all[w], byte));
+        }
+        if spec_covered(tail, byte) {
+            let w = choose|w: int| 0 <= w < tail.len() && #[trigger] spec_covers(tail[w], byte);
+            assert(all[w + head.len()] == tail[w]);
+            assert(spec_covers(all[w + head.len()], byte));
+        }
+    }
+
+    /// Safety: a kept part of a plan holds no byte of any finding, so the
+    /// redacted output contains none.
+    pub proof fn lemma_plan_keeps_no_finding_byte(
+        findings: Seq<Finding>,
+        len: int,
+        parts: Seq<Part>,
+        k: int,
+        f: int,
+        byte: int,
+    )
+        requires
+            spec_plan(findings, len, parts),
+            0 <= k < parts.len(),
+            parts[k].keep,
+            parts[k].start <= byte < parts[k].end,
+            0 <= f < findings.len(),
+        ensures
+            !(findings[f].start <= byte && byte < findings[f].end),
+    {
+        assert(spec_in_part(parts[k], byte));
+        if findings[f].start <= byte && byte < findings[f].end {
+            assert(spec_covers(findings[f], byte));
+            assert(spec_covered(findings, byte));
+        }
+    }
+
+    /// Liveness: every byte of the text that no finding covers is kept, so a
+    /// plan that redacted everything would not be one.
+    pub proof fn lemma_plan_keeps_every_clean_byte(
+        findings: Seq<Finding>,
+        len: int,
+        parts: Seq<Part>,
+        byte: int,
+    )
+        requires
+            spec_plan(findings, len, parts),
+            0 <= byte < len,
+            forall|f: int| 0 <= f < findings.len() ==> !(#[trigger] findings[f].start <= byte
+                && byte < findings[f].end),
+        ensures
+            exists|k: int|
+                0 <= k < parts.len() && (#[trigger] parts[k]).keep && parts[k].start <= byte
+                    && byte < parts[k].end,
+    {
+        lemma_union_adds_nothing(findings, byte);
+        assert(spec_placed(parts, byte));
+        let w = choose|w: int| 0 <= w < parts.len() && #[trigger] spec_in_part(parts[w], byte);
+        assert(parts[w].keep);
+    }
+
+    /// What one scrubber said about the content, for one destination.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Verdict {
+        /// Whether the content is withheld when this scrubber does not answer.
+        pub required: bool,
+        /// Whether it answered with findings, none included, rather than
+        /// `unavailable`. A timeout or an unparseable answer is not an answer.
+        pub answered: bool,
+    }
+
+    /// Where the content came from (ADR-0006).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Source {
+        /// A run, with its task outcome.
+        Run { task: TaskResult },
+        /// A memory extracted from a file, which has no outcome: its
+        /// extraction confidence in thousandths, and whether its owner
+        /// confirmed it. Thousandths rather than a float, because Verus has
+        /// no float axioms (ADR-0003).
+        File { confidence_milli: u32, owner_confirmed: bool },
+    }
+
+    /// Every required scrubber answered, and at least one did.
+    pub open spec fn spec_required_answered(verdicts: Seq<Verdict>) -> bool {
+        &&& forall|i: int|
+            0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required ==> verdicts[i].answered
+        &&& exists|i: int|
+            0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required && verdicts[i].answered
+    }
+
+    /// A run qualifies on success; a file memory on confidence at or over the
+    /// threshold, or on its owner's confirmation.
+    pub open spec fn spec_source_qualifies(source: Source, threshold_milli: u32) -> bool {
+        match source {
+            Source::Run { task } => task == TaskResult::Success,
+            Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+                || confidence_milli >= threshold_milli,
+        }
+    }
+
+    /// Whether content may go to the destination its verdicts are for.
+    pub open spec fn spec_servable(verdicts: Seq<Verdict>, source: Source, threshold_milli: u32) -> bool {
+        spec_required_answered(verdicts) && spec_source_qualifies(source, threshold_milli)
+    }
+
+    /// Whether content may go to a destination, given the verdicts of every
+    /// scrubber that applies to it and where the content came from.
+    ///
+    /// Governing: ADR-0010 (every required scrubber for the destination
+    /// answered, and the source qualifies), ADR-0006 (scrubbing fails
+    /// closed: nothing is served because a scrubber was down).
+    pub fn servable(verdicts: &Vec<Verdict>, source: Source, threshold_milli: u32) -> (ok: bool)
+        ensures
+            ok == spec_servable(verdicts@, source, threshold_milli),
+    {
+        let mut every = true;
+        let mut any = false;
+        let mut i: usize = 0;
+        while i < verdicts.len()
+            invariant
+                0 <= i <= verdicts.len(),
+                every == (forall|j: int|
+                    0 <= j < i && (#[trigger] verdicts@[j]).required ==> verdicts@[j].answered),
+                any == (exists|j: int|
+                    0 <= j < i && (#[trigger] verdicts@[j]).required && verdicts@[j].answered),
+            decreases verdicts.len() - i,
+        {
+            let verdict = verdicts[i];
+            if verdict.required && !verdict.answered {
+                every = false;
+            }
+            if verdict.required && verdict.answered {
+                any = true;
+            }
+            proof {
+                if verdict.required && verdict.answered {
+                    assert(verdicts@[i as int].required && verdicts@[i as int].answered);
+                }
+                if !every {
+                    if !(verdict.required && !verdict.answered) {
+                        let w = choose|w: int|
+                            0 <= w < i && (#[trigger] verdicts@[w]).required && !verdicts@[w].answered;
+                        assert(verdicts@[w].required && !verdicts@[w].answered);
+                    }
+                }
+            }
+            i += 1;
+        }
+        let qualifies = match source {
+            Source::Run { task } => match task {
+                TaskResult::Success => true,
+                TaskResult::Partial | TaskResult::Failure | TaskResult::Unknown => false,
+            },
+            Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+                || confidence_milli >= threshold_milli,
+        };
+        every && any && qualifies
+    }
+
+    /// Safety: a required scrubber that did not answer withholds the
+    /// content, whatever the others said and wherever it came from.
+    pub proof fn lemma_unanswered_required_is_not_servable(
+        verdicts: Seq<Verdict>,
+        source: Source,
+        threshold_milli: u32,
+        i: int,
+    )
+        requires
+            0 <= i < verdicts.len(),
+            verdicts[i].required,
+            !verdicts[i].answered,
+        ensures
+            !spec_servable(verdicts, source, threshold_milli),
+    {
+        assert(verdicts[i].required);
+    }
+
+    /// Safety: without one required answer, nothing is served. An optional
+    /// scrubber's answer, or its `unavailable`, never stands in for one, and
+    /// an empty pipeline passes nothing.
+    pub proof fn lemma_no_required_answer_is_not_servable(
+        verdicts: Seq<Verdict>,
+        source: Source,
+        threshold_milli: u32,
+    )
+        requires
+            forall|i: int|
+                0 <= i < verdicts.len() ==> !((#[trigger] verdicts[i]).required
+                    && verdicts[i].answered),
+        ensures
+            !spec_servable(verdicts, source, threshold_milli),
+    {
+    }
+
+    /// Safety: a run that did not succeed, or a file memory below the
+    /// threshold that its owner has not confirmed, is never served.
+    pub proof fn lemma_unqualified_source_is_not_servable(
+        verdicts: Seq<Verdict>,
+        source: Source,
+        threshold_milli: u32,
+    )
+        requires
+            match source {
+                Source::Run { task } => task != TaskResult::Success,
+                Source::File { confidence_milli, owner_confirmed } => !owner_confirmed
+                    && confidence_milli < threshold_milli,
+            },
+        ensures
+            !spec_servable(verdicts, source, threshold_milli),
+    {
+    }
+
+    /// Liveness: when every required scrubber answered, at least one did,
+    /// and the source qualifies, the content is served. A predicate that
+    /// always withheld would fail this.
+    pub proof fn lemma_answered_and_qualified_is_servable(
+        verdicts: Seq<Verdict>,
+        source: Source,
+        threshold_milli: u32,
+        answered: int,
+    )
+        requires
+            0 <= answered < verdicts.len(),
+            verdicts[answered].required,
+            verdicts[answered].answered,
+            forall|i: int|
+                0 <= i < verdicts.len() && (#[trigger] verdicts[i]).required
+                    ==> verdicts[i].answered,
+            match source {
+                Source::Run { task } => task == TaskResult::Success,
+                Source::File { confidence_milli, owner_confirmed } => owner_confirmed
+                    || confidence_milli >= threshold_milli,
+            },
+        ensures
+            spec_servable(verdicts, source, threshold_milli),
+    {
+        assert(verdicts[answered].required && verdicts[answered].answered);
+    }
+
+    /// Liveness: an optional scrubber that was unavailable does not withhold
+    /// content that the required ones cleared.
+    pub proof fn lemma_optional_unavailable_does_not_withhold(
+        verdicts: Seq<Verdict>,
+        optional: Verdict,
+        source: Source,
+        threshold_milli: u32,
+    )
+        requires
+            spec_servable(verdicts, source, threshold_milli),
+            !optional.required,
+            !optional.answered,
+        ensures
+            spec_servable(verdicts.push(optional), source, threshold_milli),
+    {
+        let all = verdicts.push(optional);
+        let w = choose|w: int|
+            0 <= w < verdicts.len() && (#[trigger] verdicts[w]).required && verdicts[w].answered;
+        assert(all[w] == verdicts[w]);
+        assert forall|i: int| 0 <= i < all.len() && (#[trigger] all[i]).required implies all[i].answered by {
+            if i < verdicts.len() {
+                assert(all[i] == verdicts[i]);
+            }
+        }
     }
 }
 }
