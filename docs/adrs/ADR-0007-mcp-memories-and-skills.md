@@ -70,7 +70,7 @@ are never served.
 
 **Tokens get scopes.** ADR-0004's named tokens gain a `scopes` list:
 `traces:write` (the default, so today's tokens keep working),
-`memories:read`, `memories:write`, `files:write`, `skills:read` and
+`memories:read`, `memories:write`, `files:write`, `files:read` (ADR-0011), `skills:read` and
 `memories:admin`. Every scope but `traces:write` also needs the token's
 `namespace` (ADR-0009).
 A token with no scope for a route is refused 403, not 401.

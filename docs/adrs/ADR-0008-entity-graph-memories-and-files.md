@@ -76,7 +76,7 @@ split entities through MCP tools. Nothing merges across namespaces.
 sources:
 
 * `POST /v1/files` (multipart, OpenAI Files-shaped) and an MCP `file_ingest` tool, both needing a `files:write` scope.
-* Bytes go to an object store: a local directory when embedded, S3-compatible (Garage on the fleet) when remote. The graph keeps only the key and digest. The same SHA-256 is never ingested twice in a namespace.
+* Bytes go to a pluggable blob store chosen by `[files.storage]` (ADR-0011), independent of `store.mode`: `s3` or `local` to start. The graph keeps only the key and digest. The same SHA-256 is never ingested twice in a namespace.
 * Text comes from the file when it is text, or from a configured extraction sidecar (Apache Tika or Docling, over REST) for PDFs, images and office formats. Lattice does no OCR itself.
 * Chunks are embedded by the same `embedding` role as memories, so one `memory_search` covers memories and file text together.
 
