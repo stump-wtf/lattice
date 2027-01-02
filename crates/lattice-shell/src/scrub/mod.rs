@@ -24,7 +24,8 @@
 //! @review-agent 01/02/2027 - Second review of #52: a hosted scrubber after
 //!   one that did not answer was still called, with text the silent
 //!   scrubber never cleaned, so an outage sent raw content off the fleet. It
-//!   is now skipped and counts as unavailable.
+//!   is now skipped and counts as unavailable. An endpoint's user, password
+//!   and query string are printed as `***` by `check-config` and Debug.
 pub mod http;
 pub mod kingfisher;
 pub mod presidio;
@@ -136,7 +137,7 @@ pub struct Settings {
 
 /// One `[[scrub.pipeline]]` entry.
 // Governing: ADR-0010 (the pipeline is configuration)
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ScrubberSettings {
     /// A unique name, stamped on every finding it reports.
@@ -150,9 +151,54 @@ pub struct ScrubberSettings {
     /// Whether it sends content off the fleet.
     #[serde(default)]
     pub egress: Egress,
-    /// The service's URL, for `presidio` and `http`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The service's URL, for `presidio` and `http`. A hosted scrubber's
+    /// credential can only sit in it, so its user, password and query are
+    /// printed as `***`.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_endpoint"
+    )]
     pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for ScrubberSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ScrubberSettings")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("applies_to", &self.applies_to)
+            .field("required", &self.required)
+            .field("egress", &self.egress)
+            .field("endpoint", &self.endpoint.as_deref().map(shown))
+            .finish()
+    }
+}
+
+/// An endpoint as `check-config` and Debug print it: a user, password or
+/// query string shows as `***`, and text that is not a URL shows as `***`
+/// alone (`validate` refuses it anyway).
+fn shown(endpoint: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(endpoint.trim()) else {
+        return "***".to_string();
+    };
+    if !url.username().is_empty() {
+        let _ = url.set_username("***");
+    }
+    if url.password().is_some() {
+        let _ = url.set_password(Some("***"));
+    }
+    if url.query().is_some() {
+        url.set_query(Some("***"));
+    }
+    url.to_string()
+}
+
+fn serialize_endpoint<S: serde::Serializer>(
+    endpoint: &Option<String>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    endpoint.as_deref().map(shown).serialize(serializer)
 }
 
 fn required_by_default() -> bool {
@@ -644,6 +690,35 @@ mod tests {
         let pipeline = Pipeline::from_settings(&settings).unwrap();
         let names: Vec<&str> = pipeline.stages.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(names, vec!["secrets", "pii"]);
+    }
+
+    #[test]
+    fn an_endpoint_credential_is_never_printed() {
+        let settings = Settings {
+            pipeline: vec![
+                entry("secrets", Kind::Kingfisher, &[Destination::Serve], true),
+                ScrubberSettings {
+                    endpoint: Some(
+                        "https://svc:hunter2@phi.example/v1/scrub?key=sk-live-9".to_string(),
+                    ),
+                    ..entry("medical", Kind::Http, &[Destination::Egress], false)
+                },
+            ],
+        };
+        let debug = format!("{settings:?}");
+        let toml = toml::to_string(&settings).unwrap();
+        for printed in [&debug, &toml] {
+            assert!(!printed.contains("hunter2"), "{printed}");
+            assert!(!printed.contains("sk-live-9"), "{printed}");
+            assert!(!printed.contains("svc"), "{printed}");
+            assert!(printed.contains("phi.example/v1/scrub"), "{printed}");
+        }
+        // A plain endpoint prints as it is.
+        assert_eq!(
+            shown("http://127.0.0.1:9/scrub"),
+            "http://127.0.0.1:9/scrub"
+        );
+        assert_eq!(shown("not a url"), "***");
     }
 
     #[test]
