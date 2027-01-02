@@ -73,6 +73,7 @@ The shell is a thin adapter: it reads bytes, calls the core and writes bytes.
 | [`http.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/http.rs) | The routes, authentication, limits, timeouts, graceful shutdown |
 | [`otel.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/otel.rs) | OTLP/JSON and OTLP/protobuf decoding into one span shape, the content policy, grouping spans into runs |
 | [`store.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/store.rs) | The Engram adapter: schema, the projection write, evaluation writes, reads |
+| [`engram.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/engram.rs) | Re-exports of the Engram crate's types, so the binary names one module for them and a version bump touches one place |
 | [`embedding.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/embedding.rs) | The embedding client and its circuit breaker |
 | [`hook.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/hook.rs) | `lattice hook` and `lattice outcome`: build and post the run-outcome span |
 | [`eval.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/eval.rs) | Reads what the core needs from the graph, calls it, persists the result |

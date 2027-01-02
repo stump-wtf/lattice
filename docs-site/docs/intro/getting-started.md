@@ -287,7 +287,7 @@ with `lattice: database: the data directory is in use: ...` and exit code `1`.
 
 | What you see | Why | Exit code |
 |---|---|---|
-| `lattice: search: no such route` | No run exists under that trace id | `5` |
+| `lattice: search: no such route` | No run exists under that trace id, over `--url`. From a data directory an unknown trace prints nothing and exits 0 | `5` |
 | `lattice: search: a valid writer token is required` | The reader token was missing or wrong. The message says "writer" on read routes too | `5` |
 | `lattice: no database: pass --data-dir or set LATTICE_DB__PATH` | Neither `--url` nor a data directory was given | `2` |
 

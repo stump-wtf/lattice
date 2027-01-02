@@ -31,7 +31,7 @@ release archive and checked against a pinned SHA-256.
 | The telemetry error flag is set exactly when at least one span reported an error; a reported task outcome is passed through untouched | `outcome::derive` | [ADR-0002](/decisions/ADR-0002-three-fields-never-one) |
 | A non-empty run whose spans all errored is flagged, and one whose spans are all clean is not | `outcome::lemma_error_flag_is_exact` | ADR-0002 |
 | The flag over a run split in two is the flag over either half, so merging exports can set it but never clear it | `outcome::lemma_error_flag_composes` | ADR-0002 |
-| `error_rate` is `0.0`, not NaN, with no operations | `outcome::error_rate` | [ADR-0003](/decisions/ADR-0003-pure-core-verified-with-verus) |
+| `error_rate` is `0.0`, not NaN, with no operations | `outcome::error_rate` | ADR-0002 |
 | An evaluation exists only if every citation names a span of its own run | `evaluation::new`, `cites_in_bounds` | ADR-0002 |
 | `Promote` only when the judge is calibrated, the task outcome is `success`, there are runs, and no fewer than the baseline | `promotion::compare` | ADR-0003 |
 | Anything but `Promote` names at least one failing gate, and no failing gate means `Promote` | `promotion::compare` | ADR-0003 |

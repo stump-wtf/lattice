@@ -237,8 +237,9 @@ message-content attributes as JSON on their span; `strip` empties them before
 anything is written. Credential-like attributes and HTTP request headers are
 emptied under both values. Decide this before the first export: content
 already stored stays in the data directory until you delete it (see
-[Data and backups](./data-and-backups.md)). Any other value stops startup with
-`expected keep or strip`.
+[Data and backups](./data-and-backups.md)). Any other value stops startup:
+from the environment with `expected keep or strip`, from the TOML file with
+serde's `unknown variant` wording, which quotes the refused word.
 
 ## Embedding provider
 

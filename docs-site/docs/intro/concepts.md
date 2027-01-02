@@ -226,10 +226,10 @@ graph is rebuilt by exporting the traces again.
 
 ## Embeddings and similar runs
 
-This part is built but optional. When an embedding endpoint is configured,
-each run gets a vector built from its `search_text`: the harness, the model,
-the span names and the error type, joined. It never includes message
-content. `lattice similar` and `GET /v1/runs/{trace}/similar` then find the
-runs nearest a given one. They use a hybrid search that fuses the vector
-index with a BM25 full-text index. With no endpoint configured, nothing is
+This part is built but optional. When an embedding endpoint and model are
+configured, each run gets a vector built from its `search_text`: the harness,
+the model, the span names and the error type, joined. It never includes
+message content. `lattice similar` and `GET /v1/runs/{trace}/similar` then
+find the runs nearest a given one. They use a hybrid search that fuses the
+vector index with a BM25 full-text index. With neither configured, nothing is
 embedded and everything else works the same.

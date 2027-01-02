@@ -52,13 +52,15 @@ LATTICE_LISTEN=127.0.0.1:9100 lattice --config lattice.toml check-config
 - **A variable that does not parse is an error** that names the variable,
   for example
   `LATTICE_HOOK__TIMEOUT_SECONDS: invalid digit found in string` (exit 2).
-- **Errors never echo a value.** A TOML type error reports the kind of value
-  and its line (`invalid type: string, expected u64 (line 2)`), never the
-  value, because the value may be a key put under the wrong setting.
+- **Type errors never echo a value.** A TOML type error reports the kind of
+  value and its line (`invalid type: string, expected u64 (line 2)`), never
+  the value, because the value may be a key put under the wrong setting. The
+  exception is an enumerated key given a word it does not know: see
+  `otel.message_content` below.
 - **Secrets print as `***`.** `embedding.api_key`, `hook.token`,
   `auth.reader_token` and every `auth.writer_tokens[].value` are replaced by
-  `***` in `check-config` output and in debug logs. An unset secret is left
-  out of the output.
+  `***` in `check-config` output. An unset secret is left out of the output.
+  No log line prints the configuration.
 
 ### Reading the resolved configuration
 
@@ -305,8 +307,11 @@ This policy controls the attributes that carry prompts and completions:
 | `strip` | The values are emptied before anything is written, and no `message_content` property is created |
 
 - **Validation:** the value must be exactly `keep` or `strip`, in lowercase.
-  Anything else fails with `expected keep or strip` and exit 2, and the
-  error does not echo the value.
+  Anything else fails with exit 2. From the environment the error is
+  `LATTICE_OTEL__MESSAGE_CONTENT: expected keep or strip`, without the
+  value. From the TOML file it is serde's own wording, which quotes the
+  refused word and its line:
+  `unknown variant \`x\`, expected \`keep\` or \`strip\` (line 3)`.
 - Credential-like attributes are emptied under **both** values. See
   [Run attributes](./run-attributes.md#message-content-policy) for the
   full list.

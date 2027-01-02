@@ -101,7 +101,10 @@ Code session id, not under the runtime's own trace ids. To bring them
 together, every write takes the trace's session: its run marker, or else
 the `session.id` its spans carry. Any `Run` whose `run_id` equals that
 session also gets a `CONTAINS` edge to every span with that `session_id`.
-The runtime's own spans and the hook's marker then share one run.
+The runtime's own spans and the hook's marker then share one run. The run's
+token totals sum every span it holds, the hook's marker included, which
+carries the whole transcript's usage; see the caution in
+[Connecting agents](../intro/connecting-agents.md#joining-claude-codes-own-spans).
 Writers that send no `session.id` are not affected.
 
 ## Message-content policy

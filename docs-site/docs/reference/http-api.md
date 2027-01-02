@@ -126,24 +126,28 @@ curl -sS 'http://127.0.0.1:4318/v1/runs?limit=2' \
   "count": 1,
   "runs": [
     {
-      "trace_id": "0102030405060708090a0b0c0d0e0f10",
-      "run_id": "run-1",
-      "task_outcome": "success",
-      "model": "null",
-      "harness": "crush",
+      "duration_ns": 100,
       "error_type": "null",
-      "writer_name": "demo",
+      "harness": "crush",
+      "model": "null",
+      "run_id": "run-1",
+      "search_text": "crush agent.run",
       "span_count": 1,
+      "task_outcome": "success",
+      "telemetry_error": false,
       "tokens_input": "null",
       "tokens_output": "null",
       "tokens_total": "null",
-      "duration_ns": 100,
-      "telemetry_error": false,
-      "search_text": "crush agent.run"
+      "trace_id": "0102030405060708090a0b0c0d0e0f10",
+      "writer_name": "demo"
     }
   ]
 }
 ```
+
+A run object is built as a sorted map, so its keys arrive in alphabetical
+order, the order used here; the example is only indented. Do not parse by
+position.
 
 `count` is the number of runs in this response, not in the graph. Each
 element has exactly the shape of a
@@ -207,7 +211,7 @@ curl -sS 'http://127.0.0.1:4318/v1/runs/0102030405060708090a0b0c0d0e0f10/similar
 ```
 
 ```json
-{"runs":[{"trace_id":"0102030405060708090a0b0c0d0e0f10","score":"0.0327"}]}
+{"runs":[{"score":"0.0327","trace_id":"0102030405060708090a0b0c0d0e0f10"}]}
 ```
 
 - `score` is a JSON **string**. Higher means nearer.
@@ -229,7 +233,7 @@ curl -sS http://127.0.0.1:4318/healthz
 ```
 
 ```json
-{"status":"ok","embedding":null,"vectorless_runs":0}
+{"embedding":null,"status":"ok","vectorless_runs":0}
 ```
 
 | Field | Meaning |

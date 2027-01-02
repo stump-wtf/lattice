@@ -78,12 +78,14 @@ with the usual `tracing` filter syntax:
 
 ```bash
 docker run ... -e RUST_LOG=debug lattice:dev
-docker run ... -e RUST_LOG=info,tower_http=debug lattice:dev   # adds a line per request
+docker run ... -e RUST_LOG=info,tower_http=debug lattice:dev   # adds the middleware's started/finished lines
 ```
 
 At `info` there is no access log: a request that succeeds logs only the
 `ingested` line below, and a request that is refused or fails logs one line
-saying so.
+saying so. A 5xx also logs `response failed` at ERROR. That line comes from
+the `tower_http` trace layer around the router, not from Lattice, so a
+server failure logs two lines.
 
 A line looks like this (fields vary by event, and a line may also carry the
 request's span):
@@ -100,6 +102,7 @@ request's span):
 | INFO | `ingested` | `writer`, `traces`, `written`, `duplicates`, `embedded`, `skipped`, `failed`, `vectorless` | Every accepted `POST /v1/traces` |
 | INFO | `request refused` | `error`, `code` | A client error: 401, 400, 404, 413, 415 |
 | ERROR | `request failed` | `error`, `code` | A database error, a database timeout, a panic or a configuration error while answering |
+| ERROR | `response failed` | `classification`, `latency` | Not Lattice's own: `tower_http` logs it (target `tower_http::trace::on_failure`) for every 5xx, including the empty 503 of the 30-second request timeout, which Lattice itself logs nothing about |
 | INFO | `startup embedding sweep` | `embedded`, `skipped`, `failed`, `vectorless` | The background retry of vectorless runs finished after a start |
 | WARN | `startup embedding sweep failed` | `error` | That sweep could not read the graph |
 | WARN | `the run is kept without a vector` | `error`, `trace` | One run's embedding call failed; the run is stored anyway |

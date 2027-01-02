@@ -13,6 +13,8 @@ The exit codes come from
 [`crates/lattice-shell/src/error.rs`](https://github.com/stump-wtf/lattice/blob/main/crates/lattice-shell/src/error.rs).
 
 ```text
+Lattice: judge agent runs from their traces, extract skills, and hill-climb on a verified core
+
 Usage: lattice [OPTIONS] <COMMAND>
 
 Commands:
@@ -45,6 +47,8 @@ Options:
   `[engram-server]` status lines to stderr when it opens a data directory.
 - **Closed pipes.** If stdout closes early, as with
   `lattice check-config | head -1`, Lattice exits 0 rather than failing.
+  `embed` is the exception: it prints its one line without that handling, so
+  a closed stdout makes it panic and exit 101.
 - **Trace identifiers** are 32 lowercase hex characters, the OTLP/JSON form
   of a 16-byte trace id.
 
@@ -69,11 +73,15 @@ What it does, in order:
    empty (exit 2).
 3. Opens the data directory, creating it and applying the schema if needed.
 4. Logs `serving` with the bound address.
-5. If embedding is configured, starts a background sweep that embeds every
-   run without a vector. This retries runs whose embedding failed earlier,
-   and it runs beside the listener so that a slow endpoint does not delay
-   serving. The sweep logs `startup embedding sweep` with `embedded`,
-   `skipped`, `failed` and `vectorless` counts.
+5. If embedding is configured, builds the embedder. A zero
+   `embedding.timeout_seconds` fails here, after the `serving` line, with
+   exit 2; `check-config` does not catch it (see
+   [Configuration](./configuration.md#embeddingtimeout_seconds)). It then
+   starts a background sweep that embeds every run without a vector. This
+   retries runs whose embedding failed earlier, and it runs beside the
+   listener so that a slow endpoint does not delay serving. The sweep logs
+   `startup embedding sweep` with `embedded`, `skipped`, `failed` and
+   `vectorless` counts.
 6. Serves until it receives **SIGINT or SIGTERM**, whichever comes first.
    Open connections then have 8 seconds to finish before the database is
    closed and the process exits 0.
@@ -100,7 +108,9 @@ lattice --config lattice.toml check-config --quiet && echo valid
   for an example.
 - Exit 0 when the configuration is valid, 2 when it is not.
 - It does not bind or open anything, so it accepts a non-loopback `listen`
-  with no writer tokens. `serve` refuses that configuration.
+  with no writer tokens. `serve` refuses that configuration. It also accepts
+  a zero `embedding.timeout_seconds` when an endpoint and model are set:
+  that check lives in the embedder, which only `serve` and `embed` build.
 
 ## `show`
 
@@ -249,8 +259,9 @@ event read from stdin. It takes no flags. Everything comes from the
   `gen_ai.usage.input_tokens` (input plus cache writes and reads) and
   `gen_ai.usage.output_tokens`.
 - **Outcome:** `failure` when the transcript's last assistant or user entry
-  is an API error. Otherwise `unknown`, with `ended_cleanly` true. A session
-  that simply stopped is not evidence of success
+  is an API error. Otherwise `unknown`, with `ended_cleanly` true when the
+  transcript has such an entry and false when it has none. A session that
+  simply stopped is not evidence of success
   ([ADR-0002](/decisions/ADR-0002-three-fields-never-one)). An unreadable
   or absent transcript leaves the outcome `unknown` and the facts empty, and
   does not fail the hook.
@@ -303,7 +314,7 @@ exhaustive `match` in `error.rs`. The same code also decides the
 
 | Exit | Meaning | Raised by |
 |---|---|---|
-| `0` | Success, including a closed stdout pipe | all |
+| `0` | Success, including `--help` and `--version`, and a closed stdout pipe (`embed` excepted) | all |
 | `1` | Database failure or timeout, the run endpoint refused or was unreachable (`upstream`), an internal error. Also every `hook` failure | `serve`, `show`, `similar`, `embed`, `hook`, `outcome` |
 | `2` | Invalid configuration: unreadable or unparseable file, bad variable, invalid tokens, no data directory for `show`/`similar`, an address that cannot be bound or is not allowed, a zero timeout. Also clap usage errors: an unknown flag, no subcommand, a bad `<RESULT>` | all except `hook` |
 | `3` | `unauthorized` | reserved in the table. The CLI reaches a server only through `--url`, whose failures exit 5 |

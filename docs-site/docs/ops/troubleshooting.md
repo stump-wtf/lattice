@@ -127,7 +127,7 @@ the proxy fails first with the proxy's own error.
 | A database write took over 10 seconds | `database_timeout` envelope | `request failed` at ERROR |
 | A database read took over 10 seconds | `database_timeout` envelope | `request failed` at ERROR |
 | The database refused an operation | `database` envelope | `request failed` at ERROR, with Engram's reason |
-| The whole request took over 30 seconds | empty body | none at `info` |
+| The whole request took over 30 seconds | empty body | `response failed` at ERROR from `tower_http` (not Lattice), and nothing from Lattice |
 
 Occasional timeouts under a burst are retried by senders and are safe,
 because writes are idempotent. Persistent ones point at the host: disk
